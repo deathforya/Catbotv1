@@ -22,6 +22,7 @@ import express from 'express';
 // ─────────────────────────────────────────────
 const IS_WINDOWS = process.platform === 'win32';
 const IS_LINUX = process.platform === 'linux';
+const IS_RENDER = !!process.env.RENDER;
 
 // ─────────────────────────────────────────────
 //  STORAGE PATHS
@@ -3078,9 +3079,15 @@ class Hub {
                 const hasFiles = fs.existsSync(ap) && fs.readdirSync(ap).length > 0;
                 let phone = entry.phone;
                 if (!hasFiles && !phone) {
-                    phone = await question(`Enter number for ${entry.id} (e.g. 919876543210): `);
-                    phone = phone.replace(/\D/g, '');
-                    if (!phone || phone.length < 10) continue;
+                    if (!IS_RENDER) {
+                        phone = await question(`Enter number for ${entry.id} (e.g. 919876543210): `);
+                        phone = phone.replace(/\D/g, '');
+                        if (!phone || phone.length < 10) continue;
+                    } else {
+                        console.log('[Render] Interactive terminal unavailable.');
+                        console.log('[Render] Waiting for phone number from dashboard or addbot command.');
+                        continue;
+                    }
                 }
                 const s = new Session(entry.id, phone, this, null);
                 this.sessions.set(entry.id, s);
@@ -3090,9 +3097,14 @@ class Hub {
             }
             this._save();
         } else {
-            const ph = await question('Enter number for first bot (or press Enter to skip): ');
-            if (ph?.trim()) { const c = ph.replace(/\D/g, ''); if (c.length >= 10) await this.link(c, null); }
-            else console.log('[catastrophe-BOT-4X4-V3] skipped — send .addbot in WhatsApp to add a bot\n');
+            if (!IS_RENDER) {
+                const ph = await question('Enter number for first bot (or press Enter to skip): ');
+                if (ph?.trim()) { const c = ph.replace(/\D/g, ''); if (c.length >= 10) await this.link(c, null); }
+                else console.log('[catastrophe-BOT-4X4-V3] skipped — send .addbot in WhatsApp to add a bot\n');
+            } else {
+                console.log('[Render] Interactive terminal unavailable.');
+                console.log('[Render] Waiting for phone number from dashboard or addbot command.');
+            }
         }
     }
 
