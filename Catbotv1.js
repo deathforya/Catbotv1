@@ -996,32 +996,45 @@ class Session {
 
             // ══ INFO COMMANDS ═════════════════════════════
             if (cmd === `${PREFIX}menus` && allowed) {
-                const menuTxt = MENU_TEXT();
-                // Video banner → Image banner → plain text
-                if (fs.existsSync(PATH_BANNER_VID)) {
-                    try {
-                        const vidBuf = fs.readFileSync(PATH_BANNER_VID);
-                        await this.socket.sendMessage(chat, {
-                            video: vidBuf,
-                            mimetype: 'video/mp4',
-                            caption: menuTxt
-                        });
-                    } catch {
-                        await this.send(chat, menuTxt);
-                    }
-                } else if (fs.existsSync(PATH_BANNER)) {
-                    try {
-                        const imgBuf = fs.readFileSync(PATH_BANNER);
-                        await this.socket.sendMessage(chat, {
-                            image: imgBuf,
-                            mimetype: 'image/jpeg',
-                            caption: menuTxt
-                        });
-                    } catch {
-                        await this.send(chat, menuTxt);
-                    }
-                } else {
-                    await this.send(chat, menuTxt);
+                const sections = [{
+                    title: 'Categories',
+                    rows: [
+                        { title: '📂 Admin', description: 'Bot administration commands', rowId: `${PREFIX}adminmenu` },
+                        { title: '📂 Target & Spam', description: 'Name change & spam tools', rowId: `${PREFIX}catastrophemenu` },
+                        { title: '📂 Downloader', description: 'Video, music & voice download', rowId: `${PREFIX}catastrophedown` },
+                        { title: '📂 Media', description: 'Image generation & editing', rowId: `${PREFIX}picmenu` },
+                        { title: '📂 Group', description: 'Group management tools', rowId: `${PREFIX}catastrophegrp` },
+                        { title: '📂 Games', description: 'Fun games & challenges', rowId: `${PREFIX}catastrophegames` },
+                        { title: '📂 Utility', description: 'Miscellaneous utilities', rowId: `${PREFIX}catastrophemenu` }
+                    ]
+                }];
+                try {
+                    await this.socket.sendMessage(chat, {
+                        interactiveMessage: {
+                            body: { text: `📂 *Catastrophe 4x4 V3* — Select a category below to view its commands.\n\n👑 Owner: Catastrophe  •  ⚡ Prefix: ${PREFIX}` },
+                            footer: { text: '⚡ Choose a category' },
+                            header: { title: 'Main Menu', hasMediaAttachment: false },
+                            nativeFlowMessage: {
+                                buttons: [{
+                                    name: 'single_select',
+                                    buttonParamsJson: JSON.stringify({ title: '📂 View Categories', sections })
+                                }]
+                            }
+                        }
+                    });
+                } catch {
+                    // Interactive list not supported — send compact text fallback
+                    await this.send(chat,
+                        `📂 *Catastrophe 4x4 V3 — Main Menu*\n` +
+                        `👑 Owner: Catastrophe  •  ⚡ Prefix: ${PREFIX}\n\n` +
+                        `📂 Admin → ${PREFIX}adminmenu\n` +
+                        `📂 Target & Spam → ${PREFIX}catastrophemenu\n` +
+                        `📂 Downloader → ${PREFIX}catastrophedown\n` +
+                        `📂 Media → ${PREFIX}picmenu\n` +
+                        `📂 Group → ${PREFIX}catastrophegrp\n` +
+                        `📂 Games → ${PREFIX}catastrophegames\n` +
+                        `📂 Utility → ${PREFIX}catastrophemenu`
+                    );
                 }
                 return;
             }
