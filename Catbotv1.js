@@ -195,6 +195,25 @@ const TARGET_MENU = () => `
 ┃
 ╰━━━〔 4𝗫4 𝗩3 〕━━━╯`;
 
+const ADMIN_MENU = () => `
+╭────── 「 Catastrophe 4𝗫4 𝗩3 」──────
+│ 👑 ᴏᴡɴᴇʀ : Catastrophe
+│ ⚡ ᴘʀᴇғɪx : [ ${PREFIX} ]
+│ 🛠️ ᴍᴇɴᴜ  : ADMIN MENU
+╰───────────────────────────────
+
+⚡ ${PREFIX}admin
+⚡ ${PREFIX}unadmin
+⚡ ${PREFIX}sub
+⚡ ${PREFIX}unsub
+⚡ ${PREFIX}addbot
+⚡ ${PREFIX}setprefix
+⚡ ${PREFIX}on
+⚡ ${PREFIX}off
+⚡ ${PREFIX}restart
+
+━━━━━━━━━━━━━━━━━━━━━━`;
+
 const DL_MENU = () => `
 ╭━━━  〔 ⚡️ 𝟰𝗫𝟰 𝗗𝗢𝗪𝗡𝗟𝗢𝗔𝗗 ⚡ 〕━━━╮
 ┃              〔 4𝗫4 𝗩3 〕
