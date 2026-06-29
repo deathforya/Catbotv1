@@ -1044,6 +1044,12 @@ class Session {
                 await this.send(chat, TARGET_MENU());
                 return;
             }
+            
+            // --- Admin Menu---
+            if (cmd === `${PREFIX}adminmenu` && allowed) {
+                await this.send(chat, ADMIN_MENU());
+                return;
+             }
 
             // ══ DL MENU ═══════════════════════════════════
             if (cmd === `${PREFIX}catastrophedown` && allowed) {
