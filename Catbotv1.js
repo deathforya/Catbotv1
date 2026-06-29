@@ -4381,6 +4381,10 @@ function requirePairToken(req, res, next) {
     next();
 }
 
+app.get('/healthz', (req, res) => {
+    res.json({ status: 'ok', uptime: process.uptime(), timestamp: Date.now() });
+});
+
 app.get('/', renderDashboard);
 app.get('/pair', requirePairToken, renderPairing);
 
