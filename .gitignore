@@ -1,0 +1,11 @@
+node_modules/
+store/
+sessions/
+auth_info*/
+bin/
+*.log
+.env
+yt-dlp.exe
+ffmpeg.exe
+yt-dlp
+ffmpeg
