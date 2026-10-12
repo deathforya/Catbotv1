@@ -225,6 +225,7 @@ const DL_MENU = () => `
 ┃⚡️ ${PREFIX}play [name]
 ┃⚡️ ${PREFIX}spotify [name]
 ┃⚡️ ${PREFIX}yt [name]
+┃⚡️ ${PREFIX}music [url]
 ┣━━━〔 4𝗫4 𝗩𝗢𝗜𝗖𝗘 〕━━━┫
 ┃⚡️ ${PREFIX}voice [text]
 ┃⚡️ ${PREFIX}voiceatk [text] [ms]
@@ -674,6 +675,476 @@ const makeTTS = async (text) => {
 };
 
 // ─────────────────────────────────────────────
+//  MUSIC DOWNLOADER HELPERS  (!music <url>)
+// ─────────────────────────────────────────────
+
+const MUSIC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+const MUSIC_MAX_TRACKS = 100;
+const MUSIC_DL_TIMEOUT = 120000;
+const MUSIC_NET_TIMEOUT = 20000;
+const MUSIC_MAX_FILE = 50 * 1024 * 1024;
+const MUSIC_PROGRESS_EVERY = 5;
+
+const MUSIC_AUDIO_MIME = {
+    '.mp3': 'audio/mpeg',
+    '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac',
+    '.ogg': 'audio/ogg; codecs=opus',
+    '.opus': 'audio/ogg; codecs=opus',
+    '.wav': 'audio/wav'
+};
+
+const detectMusicUrl = (input) => {
+    try {
+        const url = new URL(input);
+        const host = (url.hostname || '').replace(/^www\./, '');
+        const path = url.pathname || '';
+        if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+            const list = url.searchParams.get('list');
+            if (list) return { platform: 'youtube', kind: 'playlist', id: list };
+            const v = url.searchParams.get('v');
+            if (v) return { platform: 'youtube', kind: 'track', id: v };
+            const shortMatch = path.match(/^\/(shorts|embed|live)\/([A-Za-z0-9_-]{6,})/);
+            if (shortMatch) return { platform: 'youtube', kind: 'track', id: shortMatch[2] };
+            return null;
+        }
+        if (host === 'youtu.be') {
+            const id = path.slice(1).split('/')[0];
+            return id ? { platform: 'youtube', kind: 'track', id } : null;
+        }
+        if (host === 'open.spotify.com') {
+            const parts = path.split('/').filter(Boolean);
+            if ((parts[0] === 'track' || parts[0] === 'playlist') && parts[1]) {
+                return { platform: 'spotify', kind: parts[0] === 'track' ? 'track' : 'playlist', id: parts[1].split('?')[0] };
+            }
+            return null;
+        }
+        if (host === 'music.apple.com') {
+            const parts = path.split('/').filter(Boolean);
+            const searchParams = new URLSearchParams(url.search);
+            const trackIdFromQuery = searchParams.get('i');
+            if (parts[1] === 'playlist' && parts[3]) {
+                return { platform: 'apple', kind: 'playlist', id: parts[3].split('?')[0], region: parts[0] || 'us', slug: parts[2] || '' };
+            }
+            if ((parts[1] === 'song' || parts[1] === 'album') && parts[3]) {
+                const trackId = trackIdFromQuery || parts[3].split('?')[0];
+                return { platform: 'apple', kind: 'track', id: trackId, region: parts[0] || 'us', slug: parts[2] || '' };
+            }
+            return null;
+        }
+        return null;
+    } catch { return null; }
+};
+
+const musicFetch = async (url, opts = {}) => {
+    const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(MUSIC_NET_TIMEOUT) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res;
+};
+
+const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true) => {
+    const yargs = ['--no-warnings', '--no-check-certificates'];
+    if (useCookies && fs.existsSync('./store/cookies.txt')) yargs.push('--cookies', './store/cookies.txt');
+    else if (!useCookies) { }
+    else yargs.push('--cookies-from-browser', 'edge');
+    yargs.push(...args);
+    return spawnSync(YTDLP_PATH, yargs, { timeout: timeoutMs, encoding: 'utf-8', maxBuffer: 20 * 1024 * 1024 });
+};
+
+// ─────────────────────────────────────────────
+//  REUSABLE YOUTUBE SEARCH + DOWNLOAD HELPER
+//  Used by !play, !yt, and !music
+// ─────────────────────────────────────────────
+const searchYouTube = async (query, maxResults = 5) => {
+    const args = [`ytsearch${maxResults}:${query}`, '--js-runtimes', 'node', '--dump-json', '--flat-playlist', '--no-warnings'];
+    let result = runYtDlp(args, 30000);
+    if (result.status !== 0) result = runYtDlp(args, 30000, false);
+    if (result.status !== 0 || !result.stdout) throw new Error('YouTube search failed');
+    return (result.stdout || '').split('\n').filter(l => l.trim())
+        .map(l => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(e => e && e.id);
+};
+
+const pickBestYouTubeMatch = (candidates, targetTitle, targetArtist, targetDuration) => {
+    const nTitle = normalizeStr(targetTitle);
+    const nArtist = normalizeStr(targetArtist);
+    if (!nTitle) return null;
+
+    let best = null;
+    let bestScore = 0.5;
+
+    for (const c of candidates) {
+        const cTitleRaw = c.title || '';
+        const cTitle = normalizeStr(cTitleRaw);
+        const cArtist = normalizeStr(c.uploader || c.channel || '');
+
+        const titleScore = levSim(nTitle, cTitle) * 0.6 + tokenSim(nTitle, cTitle) * 0.4;
+        let artistScore = 0.5;
+        if (nArtist && cArtist) artistScore = levSim(nArtist, cArtist) * 0.6 + tokenSim(nArtist, cArtist) * 0.4;
+
+        let score = titleScore * 0.6 + artistScore * 0.2;
+
+        if (targetDuration && typeof c.duration === 'number' && c.duration > 0) {
+            const diff = Math.abs(c.duration - targetDuration);
+            const pct = diff / targetDuration;
+            if (pct <= 0.04) score += 0.15;
+            else if (pct <= 0.08) score += 0.1;
+            else if (pct <= 0.12) score += 0.05;
+            else if (pct <= 0.15) score += 0;
+            else if (pct <= 0.25) score -= 0.15;
+            else score -= 0.3;
+        }
+
+        const lowerTitle = cTitleRaw.toLowerCase();
+
+        if (/\b(official\s+(audio|music|video|lyric))\b/i.test(lowerTitle)) score += 0.12;
+        else if (/\b(official)\b/i.test(lowerTitle)) score += 0.05;
+        if (/\b(lyrics?|lyric\s+video)\b/i.test(lowerTitle)) score += 0.1;
+        if (/\b(audio|music\s+video)\b/i.test(lowerTitle)) score += 0.05;
+
+        const negativePatterns = [
+            /\b(remix|cover|instrumental|karaoke|live|acoustic|8d|slowed|reverb|mashup|extended|sped\s*up|speed\s*up|nightcore|bass\s*boosted)\b/i,
+            /\b(interview|movie\s+scene|reaction|dj\s+mix|compilation|megamix|radio\s+edit|clean\s+version)\b/i,
+            /\b(tutorial|how\s+to|lesson|guitar|piano|drum|bass)\b/i,
+        ];
+        for (const pat of negativePatterns) {
+            if (pat.test(lowerTitle)) { score -= 0.25; break; }
+        }
+
+        if (/\b(vevo|official\s+artist|topic)\b/i.test(cArtist)) score += 0.05;
+
+        if (score > bestScore) { bestScore = score; best = c; }
+    }
+    return best || null;
+};
+
+const downloadYouTubeAudio = async (url, outPathNoExt) => {
+    if (!url || typeof url !== 'string' || !url.trim()) {
+        throw new Error('YouTube URL is missing');
+    }
+    url = url.trim();
+    console.log(`[MUSIC DOWNLOAD] URL: ${url}`);
+    const { dir, base: rawBase } = splitDirFile(outPathNoExt);
+    const base = rawBase.replace(/%/g, '');
+    outPathNoExt = (dir === '.' ? '' : dir + '/') + base;
+
+    const primarySelector = 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]/bestaudio[ext=mp3]/bestaudio';
+    const fallbackSelector = 'bestaudio';
+
+    const runWithSelector = (selector, useCookies = true) => runYtDlp([
+        '--js-runtimes', 'node',
+        '--no-playlist',
+        '--max-filesize', '55m',
+        '-f', selector,
+        '-o', outPathNoExt + '.%(ext)s',
+        url
+    ], MUSIC_DL_TIMEOUT, useCookies);
+
+    let result = runWithSelector(primarySelector);
+    if (result.status !== 0) {
+        console.warn('[MUSIC] primary format failed, trying fallback selector');
+        result = runWithSelector(fallbackSelector);
+    }
+    if (result.status !== 0) {
+        console.warn('[MUSIC] fallback format failed, retrying without cookies');
+        result = runWithSelector(fallbackSelector, false);
+    }
+    if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-150));
+    const found = fs.readdirSync(dir).find(f => f.startsWith(base + '.'));
+    if (!found) throw new Error('audio file not found after download');
+    let filePath = (dir === '.' ? '' : dir + '/') + found;
+    let ext = found.slice(found.lastIndexOf('.')).toLowerCase();
+    if (ext === '.webm') {
+        const oggPath = outPathNoExt + '.ogg';
+        const r = spawnSync(FFMPEG_PATH, ['-y', '-i', filePath, '-c:a', 'copy', oggPath], { timeout: 60000, encoding: 'utf-8' });
+        try { fs.unlinkSync(filePath); } catch { }
+        if (r.status === 0 && fs.existsSync(oggPath)) { filePath = oggPath; ext = '.ogg'; }
+        else throw new Error('webm remux failed');
+    }
+    if (!MUSIC_AUDIO_MIME[ext]) {
+        const m4aPath = outPathNoExt + '.m4a';
+        const r = spawnSync(FFMPEG_PATH, ['-y', '-i', filePath, '-c:a', 'aac', '-b:a', '256k', '-vn', m4aPath], { timeout: 120000, encoding: 'utf-8' });
+        try { fs.unlinkSync(filePath); } catch { }
+        if (r.status === 0 && fs.existsSync(m4aPath)) { filePath = m4aPath; ext = '.m4a'; }
+        else throw new Error('audio conversion failed');
+    }
+    const size = fs.statSync(filePath).size;
+    if (size > MUSIC_MAX_FILE) {
+        try { fs.unlinkSync(filePath); } catch { }
+        throw new Error('track exceeds 50MB WhatsApp limit');
+    }
+    return { filePath, ext, size };
+};
+
+const getYouTubeMeta = async (url, kind) => {
+    const args = ['--js-runtimes', 'node', '--dump-json', '--no-warnings'];
+    args.push(kind === 'playlist' ? '--flat-playlist' : '--no-playlist');
+    args.push(url);
+    let result = runYtDlp(args, 60000);
+    if (result.status !== 0) result = runYtDlp(args, 60000, false);
+    if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-200));
+    const entries = (result.stdout || '').split('\n').filter(l => l.trim())
+        .map(l => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(e => e && e.id);
+    if (!entries.length) throw new Error('no metadata returned');
+    if (kind === 'track') {
+        const e = entries[0];
+        return { title: e.title || 'Unknown', artist: e.uploader || e.channel || '', duration: typeof e.duration === 'number' ? e.duration : null };
+    }
+    const name = entries[0].playlist_title || entries[0].title || 'YouTube Playlist';
+    const tracks = entries.slice(0, MUSIC_MAX_TRACKS).map(e => ({
+        title: e.title || 'Unknown',
+        artist: e.uploader || e.channel || '',
+        duration: typeof e.duration === 'number' ? e.duration : null,
+        url: e.webpage_url || `https://www.youtube.com/watch?v=${e.id}`
+    }));
+    return { name, tracks };
+};
+
+const extractAppleServerData = (html) => {
+    const marker = 'serialized-server-data">';
+    const i = html.indexOf(marker);
+    if (i < 0) throw new Error('apple music page data not found');
+    const start = i + marker.length;
+    const end = html.indexOf('</script>', start);
+    if (end < 0) throw new Error('apple music page data truncated');
+    return JSON.parse(html.slice(start, end));
+};
+
+const getAppleMeta = async (url, det, kind) => {
+    const res = await musicFetch(url, { headers: { 'User-Agent': MUSIC_UA } });
+    const json = extractAppleServerData(await res.text());
+    const data = json?.data?.[0]?.data;
+    if (!data?.sections) throw new Error('apple music page structure not found');
+    if (kind === 'track') {
+        const header = data.sections.find(s => s.itemKind === 'songDetailHeader');
+        const inner = header?.items?.[0] || {};
+        let title = inner.title || '';
+        let artist = inner.artists || '';
+        let album = '';
+        let duration = null;
+        try {
+            const r = await musicFetch(`https://itunes.apple.com/lookup?id=${det.id}&entity=song`);
+            const j = await r.json();
+            const t = j?.results?.[0];
+            if (t) {
+                if (!title) title = t.trackName || '';
+                if (!artist) artist = t.artistName || '';
+                album = t.collectionName || '';
+                if (typeof t.trackTimeMillis === 'number') duration = Math.round(t.trackTimeMillis / 1000);
+            }
+        } catch { }
+        return { title, artist, album, duration };
+    }
+    const header = data.sections.find(s => s.itemKind === 'containerDetailHeaderLockup');
+    const hInner = header?.items?.[0] || {};
+    const name = hInner.title || 'Apple Music Playlist';
+    const trackSection = data.sections.find(s => s.itemKind === 'trackLockup');
+    const items = trackSection?.items || [];
+    const tracks = items.slice(0, MUSIC_MAX_TRACKS).map((t, i) => ({
+        title: t.title || `Track ${i + 1}`,
+        artist: t.subtitleLinks?.[0]?.title || t.artistName || '',
+        album: '',
+        duration: typeof t.duration === 'number' ? Math.round(t.duration / 1000) : null,
+        trackNumber: typeof t.trackNumber === 'number' ? t.trackNumber : i + 1
+    }));
+    return { name, tracks };
+};
+
+const extractSpotifyEmbed = (html) => {
+    const marker = '__NEXT_DATA__"';
+    const i = html.indexOf(marker);
+    if (i < 0) throw new Error('spotify embed data not found');
+    const start = html.indexOf('>', i) + 1;
+    const end = html.indexOf('</script>', start);
+    if (end < 0) throw new Error('spotify embed data truncated');
+    return JSON.parse(html.slice(start, end));
+};
+
+const getSpotifyMeta = async (url, det, kind) => {
+    if (kind === 'track') {
+        let title = '', artist = '', duration = null;
+        try {
+            const r = await musicFetch(`https://open.spotify.com/embed/track/${det.id}`, { headers: { 'User-Agent': MUSIC_UA } });
+            const json = extractSpotifyEmbed(await r.text());
+            const e = json?.props?.pageProps?.state?.data?.entity;
+            if (e) {
+                title = e.title || '';
+                artist = (e.artists || []).map(a => a.name).join(', ');
+                if (typeof e.duration === 'number') duration = Math.round(e.duration / 1000);
+            }
+        } catch { }
+        if (!title) {
+            try {
+                const r = await musicFetch(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`);
+                const j = await r.json();
+                title = j.title || '';
+            } catch { }
+        }
+        return { title, artist, album: '', duration };
+    }
+    const r = await musicFetch(`https://open.spotify.com/embed/playlist/${det.id}`, { headers: { 'User-Agent': MUSIC_UA } });
+    const json = extractSpotifyEmbed(await r.text());
+    const e = json?.props?.pageProps?.state?.data?.entity;
+    const name = e?.name || 'Spotify Playlist';
+    const list = e?.trackList || [];
+    const tracks = list.slice(0, MUSIC_MAX_TRACKS).map((t, i) => ({
+        title: t.title || `Track ${i + 1}`,
+        artist: t.subtitle || '',
+        album: '',
+        duration: typeof t.duration === 'number' ? Math.round(t.duration / 1000) : null,
+        trackNumber: i + 1
+    }));
+    return { name, tracks };
+};
+
+const normalizeStr = (s) => (s || '')
+    .toLowerCase()
+    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\b(official|lyrics?|video|audio|hd|4k|explicit)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const levSim = (a, b) => {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const m = a.length, n = b.length;
+    if (Math.abs(m - n) > Math.max(m, n) * 0.5) return 0;
+    let prev = Array.from({ length: n + 1 }, (_, i) => i);
+    for (let i = 1; i <= m; i++) {
+        const cur = [i];
+        for (let j = 1; j <= n; j++) {
+            cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        prev = cur;
+    }
+    return 1 - prev[n] / Math.max(m, n);
+};
+
+const tokenSim = (a, b) => {
+    const ta = new Set(a.split(' ').filter(Boolean));
+    const tb = new Set(b.split(' ').filter(Boolean));
+    if (!ta.size || !tb.size) return 0;
+    let inter = 0;
+    for (const t of ta) if (tb.has(t)) inter++;
+    return inter / (ta.size + tb.size - inter);
+};
+
+const splitDirFile = (p) => {
+    const i = p.lastIndexOf('/');
+    return i < 0 ? { dir: '.', base: p } : { dir: p.slice(0, i), base: p.slice(i + 1) };
+};
+
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+
+const crc32 = (buf) => {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+};
+
+const createZip = (files, zipPath) => {
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    const now = new Date();
+    const time = (now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2);
+    const date = (((now.getFullYear() - 1980) & 0x7F) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    for (const f of files) {
+        const data = fs.readFileSync(f.path);
+        const nameBuf = Buffer.from(f.name, 'utf8');
+        const crc = crc32(data);
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034B50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0, 6);
+        local.writeUInt16LE(0, 8);
+        local.writeUInt16LE(time, 10);
+        local.writeUInt16LE(date, 12);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(data.length, 18);
+        local.writeUInt32LE(data.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        local.writeUInt16LE(0, 28);
+        chunks.push(local, nameBuf, data);
+        const cen = Buffer.alloc(46);
+        cen.writeUInt32LE(0x02014B50, 0);
+        cen.writeUInt16LE(20, 4);
+        cen.writeUInt16LE(20, 6);
+        cen.writeUInt16LE(0, 8);
+        cen.writeUInt16LE(0, 10);
+        cen.writeUInt16LE(time, 12);
+        cen.writeUInt16LE(date, 14);
+        cen.writeUInt32LE(crc, 16);
+        cen.writeUInt32LE(data.length, 20);
+        cen.writeUInt32LE(data.length, 24);
+        cen.writeUInt16LE(nameBuf.length, 28);
+        cen.writeUInt16LE(0, 30);
+        cen.writeUInt16LE(0, 32);
+        cen.writeUInt16LE(0, 34);
+        cen.writeUInt16LE(0, 36);
+        cen.writeUInt32LE(0, 38);
+        cen.writeUInt32LE(offset, 42);
+        central.push(Buffer.concat([cen, nameBuf]));
+        offset += 30 + nameBuf.length + data.length;
+    }
+    const cdBuf = Buffer.concat(central);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054B50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(files.length, 8);
+    eocd.writeUInt16LE(files.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+    fs.writeFileSync(zipPath, Buffer.concat([...chunks, cdBuf, eocd]));
+    return fs.statSync(zipPath).size;
+};
+
+const sanitizeFile = (name) => {
+    const clean = (name || '')
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/[. ]+$/, '');
+    const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+    let result = (clean || 'music').slice(0, 80);
+    if (reserved.test(result.split('.')[0])) result = '_' + result;
+    return result;
+};
+
+const cleanupMusicJob = (dir) => {
+    try { if (dir && fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); } catch { }
+};
+
+const newMusicJobDir = () => {
+    let dir;
+    for (let i = 0; i < 5; i++) {
+        dir = `./store/music_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        try { fs.mkdirSync(dir + '/tracks', { recursive: true }); return dir; }
+        catch { }
+    }
+    throw new Error('could not create unique temp directory');
+};
+
+const fmtSize = (bytes) => {
+    const mb = bytes / 1024 / 1024;
+    return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+};
+
+// ─────────────────────────────────────────────
 //  RATE LIMIT DETECTION helper
 // ─────────────────────────────────────────────
 const isRateErr = e => {
@@ -1069,6 +1540,12 @@ class Session {
                 await this.send(chat, ADMIN_MENU());
                 return;
              }
+
+            // --- Admin Menu---
+            if (cmd === `${PREFIX}adminmenu` && allowed) {
+                await this.send(chat, ADMIN_MENU());
+                return;
+            }
 
             // ══ DL MENU ═══════════════════════════════════
             if (cmd === `${PREFIX}catastrophedown` && allowed) {
@@ -1984,49 +2461,24 @@ class Session {
 
                 await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 🔍 ꜱᴇᴀʀᴄʜɪɴɢ 〕━\n┃ YouTube: *${query}*...\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
 
-                const ytdlpPath = YTDLP_PATH;
-                const tmpFile = `./store/_dl_play_${Date.now()}`;
-
                 try {
-                    const args = [
-                        '--js-runtimes', 'node',
-                        '--no-playlist',
-                        '--max-filesize', '50m',
-                        '--extract-audio',
-                        '--audio-format', 'mp3',
-                        '-o', tmpFile + '.%(ext)s',
-                        '--no-warnings',
-                        '--no-check-certificates'
-                    ];
-                    if (fs.existsSync('./store/cookies.txt')) {
-                        args.push('--cookies', './store/cookies.txt');
-                    } else {
-                        args.push('--cookies-from-browser', 'edge');
-                    }
-                    args.push(`ytsearch1:${query}`);
+                    const candidates = await searchYouTube(query, 1);
+                    if (!candidates.length) { await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ɴᴏ ʀᴇꜱᴜʟᴛꜱ 〕━\n┃ ${g('no songs found for')}: ${query}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`); return; }
+                    const video = candidates[0];
+                    const url = `https://www.youtube.com/watch?v=${video.id}`;
 
-                    const result = spawnSync(ytdlpPath, args, {
-                        timeout: 120000,
-                        encoding: 'utf-8'
-                    });
-
-                    const storeFiles = fs.readdirSync('./store');
-                    const dlFile = storeFiles.find(f => f.startsWith(`_dl_play_`) && f.includes(tmpFile.split('/').pop()));
-
-                    if (dlFile && result.status !== null) {
-                        const filePath = `./store/${dlFile}`;
-                        const buffer = fs.readFileSync(filePath);
-
+                    const jobDir = newMusicJobDir();
+                    try {
+                        const { filePath, ext, size } = await downloadYouTubeAudio(url, jobDir + '/tracks/' + sanitizeFile(video.title).slice(0, 50));
+                        const buf = fs.readFileSync(filePath);
                         await this.socket.sendMessage(chat, {
-                            audio: buffer,
-                            mimetype: 'audio/mpeg',
-                            ptt: false
+                            audio: buf,
+                            mimetype: MUSIC_AUDIO_MIME[ext] || 'audio/mpeg',
+                            ptt: false,
+                            fileName: sanitizeFile(video.title).slice(0, 60) + ext
                         });
-
-                        try { fs.unlinkSync(filePath); } catch { }
-                    } else {
-                        await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ʏᴏᴜᴛᴜʙᴇ 〕━\n┃ ${g('failed to download from YouTube')}\n┃ ${result.stderr?.slice(-100) || 'not found'}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
-                    }
+                        await send(`✅ *${video.title.slice(0, 50)}*\n📦 ${fmtSize(size)}\n📻 YouTube • ${g('best audio')}`);
+                    } finally { cleanupMusicJob(jobDir); }
                 } catch (e) {
                     await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ᴇʀʀᴏʀ 〕━\n┃ ${e.message}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
                 }
@@ -2136,39 +2588,20 @@ class Session {
                         } else await this.send(chat, caption);
                     } catch { await this.send(chat, caption); }
 
-                    const ytdlpPath = YTDLP_PATH;
-                    const tmpFile = `./store/_dl_yt_${Date.now()}`;
-
+                    const jobDir = newMusicJobDir();
                     try {
-                        const args = [
-                            '--js-runtimes', 'node',
-                            '--no-playlist',
-                            '--max-filesize', '50m',
-                            '--extract-audio',
-                            '--audio-format', 'mp3',
-                            '-o', tmpFile + '.%(ext)s',
-                            '--no-warnings',
-                            '--no-check-certificates'
-                        ];
-                        if (fs.existsSync('./store/cookies.txt')) { args.push('--cookies', './store/cookies.txt'); }
-                        else { args.push('--cookies-from-browser', 'edge'); }
-                        args.push(url);
-
-                        const result = spawnSync(ytdlpPath, args, { timeout: 120000, encoding: 'utf-8' });
-                        const storeFiles = fs.readdirSync('./store');
-                        const dlFile = storeFiles.find(f => f.startsWith(`_dl_yt_`) && f.includes(tmpFile.split('/').pop()));
-
-                        if (dlFile && result.status !== null) {
-                            const filePath = `./store/${dlFile}`;
-                            const buffer = fs.readFileSync(filePath);
-                            await this.socket.sendMessage(chat, { audio: buffer, mimetype: 'audio/mpeg', ptt: false });
-                            try { fs.unlinkSync(filePath); } catch { }
-                        } else {
-                            await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ʏᴏᴜᴛᴜʙᴇ 〕━\n┃ ${g('failed to download from YouTube')}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
-                        }
+                        const { filePath, ext, size } = await downloadYouTubeAudio(url, jobDir + '/tracks/' + sanitizeFile(video.title).slice(0, 50));
+                        const buf = fs.readFileSync(filePath);
+                        await this.socket.sendMessage(chat, {
+                            audio: buf,
+                            mimetype: MUSIC_AUDIO_MIME[ext] || 'audio/mpeg',
+                            ptt: false,
+                            fileName: sanitizeFile(video.title).slice(0, 60) + ext
+                        });
+                        await send(`✅ *${video.title.slice(0, 50)}*\n📦 ${fmtSize(size)}\n📻 YouTube • ${g('best audio')}`);
                     } catch (e) {
                         await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ᴅᴏᴡɴʟᴏᴀᴅ ꜰᴀɪʟᴇᴅ 〕━\n┃ ${g('download failed')}: ${e.message}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
-                    }
+                    } finally { cleanupMusicJob(jobDir); }
                     this._ytCache = null; // clear cache
                     return;
                 }
@@ -2179,6 +2612,7 @@ class Session {
                     const ytdlpPath = YTDLP_PATH;
                     const args = [
                         'ytsearch5:' + query,
+                        '--js-runtimes', 'node',
                         '--dump-json',
                         '--flat-playlist',
                         '--no-warnings'
@@ -2295,6 +2729,16 @@ class Session {
                 } catch (e) {
                     await this.send(chat, `╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ᴇʀʀᴏʀ 〕━\n┃ ${g('search failed')}: ${e.message}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
                 }
+                return;
+            }
+
+            // ══ .music <url> (unified music downloader) ═══
+            if (body.toLowerCase().startsWith(`${PREFIX}music `)) {
+                await this.handleMusic(chat, body.slice(PREFIX.length + 6).trim());
+                return;
+            }
+            if (cmd === `${PREFIX}music`) {
+                await this.handleMusic(chat, '');
                 return;
             }
 
@@ -3071,6 +3515,231 @@ class Session {
 
             }
         } catch (e) { console.error(`[${this.id}] handle err:`, e.message); }
+    }
+
+    // ═══════════════════════════════════════════
+    //  !music <url> — unified music downloader
+    // ═══════════════════════════════════════════
+    async handleMusic(chat, input) {
+        const send = t => this.send(chat, t);
+        const fail = msg => send(`╔═〔 Catastrophe 〕═╗\n┣━〔 ❌ ᴍᴜꜱɪᴄ 〕━\n┃ ${msg}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
+
+        const url = (input || '').trim();
+        if (!url) {
+            await send(
+                `📋 ${PREFIX}music [${g('url')}]\n` +
+                `${g('supported')}:\n` +
+                `  🎬 YouTube ${g('video')} / ${g('playlist')}\n` +
+                `  🍎 Apple Music ${g('song')} / ${g('playlist')}\n` +
+                `  🎵 Spotify ${g('track')} / ${g('playlist')}\n\n` +
+                `${g('example')}:\n` +
+                `  ${PREFIX}music https://youtube.com/watch?v=...\n` +
+                `  ${PREFIX}music https://open.spotify.com/track/...`
+            );
+            return;
+        }
+
+        const det = detectMusicUrl(url);
+        if (!det) {
+            await fail(`${g('unsupported or invalid url')}\n┃ ${g('supported')}: YouTube, Apple Music, Spotify`);
+            return;
+        }
+
+        let jobDir = null;
+        try {
+            // ── YouTube single video ──────────────────────
+            if (det.platform === 'youtube' && det.kind === 'track') {
+                let meta;
+                try { meta = await getYouTubeMeta(url, 'track'); }
+                catch (e) { await fail(`${g('could not fetch video')}: ${String(e.message || e).slice(0, 80)}`); return; }
+
+                await send(`╔═〔 Catastrophe 〕═╗\n┣━〔 ⏳ ᴅᴏᴡɴʟᴏᴀᴅɪɴɢ 〕━\n┃ 🎵 ${meta.title.slice(0, 60)}\n┃ 🎤 ${(meta.artist || '—').slice(0, 60)}\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
+                jobDir = newMusicJobDir();
+                try {
+                    const { filePath, ext, size } = await downloadYouTubeAudio(url, jobDir + '/tracks/' + sanitizeFile(meta.title).slice(0, 50));
+                    const buf = fs.readFileSync(filePath);
+                    await this.socket.sendMessage(chat, {
+                        audio: buf,
+                        mimetype: MUSIC_AUDIO_MIME[ext] || 'audio/mpeg',
+                        fileName: sanitizeFile(meta.title).slice(0, 60) + ext
+                    });
+                    await send(`✅ *${meta.title.slice(0, 50)}*\n📦 ${fmtSize(size)}\n📻 YouTube • ${g('best audio')}`);
+                } finally { cleanupMusicJob(jobDir); }
+                return;
+            }
+
+            // ── YouTube playlist ──────────────────────────
+            if (det.platform === 'youtube' && det.kind === 'playlist') {
+                let meta;
+                try { meta = await getYouTubeMeta(url, 'playlist'); }
+                catch (e) { await fail(`${g('could not fetch playlist')}: ${String(e.message || e).slice(0, 80)}`); return; }
+                if (!meta.tracks.length) { await fail(g('playlist is empty or unavailable')); return; }
+
+                await send(`╔═〔 Catastrophe 〕═╗\n┣━〔 🎵 ᴘʟᴀʏʟɪꜱᴛ 〕━\n┃ ${g('processing')} ${meta.tracks.length} ${g('tracks')}...\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
+                jobDir = newMusicJobDir();
+                try {
+                    const ok = [], failed = [];
+                    for (let i = 0; i < meta.tracks.length; i++) {
+                        const t = meta.tracks[i];
+                        try {
+                            const r = await downloadYouTubeAudio(t.url, jobDir + '/tracks/' + String(i + 1).padStart(2, '0') + ' - ' + sanitizeFile(t.title).slice(0, 50));
+                            ok.push({ name: String(i + 1).padStart(2, '0') + ' - ' + sanitizeFile(t.title).slice(0, 60) + r.ext, path: r.filePath });
+                        } catch (e) {
+                            failed.push(`${i + 1}. ${t.title}`);
+                            console.warn(`[MUSIC] yt track ${i + 1} failed:`, e.message);
+                        }
+                        if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length}`);
+                    }
+                    if (!ok.length) { await fail(`no tracks could be downloaded\n┃ ${g('the playlist may be private or deleted')}`); return; }
+
+                    const zipName = sanitizeFile(meta.name || 'YouTube Playlist') + '.zip';
+                    const zipPath = jobDir + '/' + zipName;
+                    let zipSize;
+                    try { zipSize = createZip(ok, zipPath); }
+                    catch (e) { await fail(`zip creation failed: ${e.message}`); return; }
+                    if (zipSize > MUSIC_MAX_FILE) { await fail(`zip too large: ${fmtSize(zipSize)}`); return; }
+
+                    await this.socket.sendMessage(chat, { document: fs.readFileSync(zipPath), mimetype: 'application/zip', fileName: zipName });
+                    let msg = `✅ *${g('playlist ready')}*\n📦 ${ok.length} ${g('tracks')} • ${fmtSize(zipSize)}\n📻 YouTube`;
+                    if (failed.length) {
+                        msg += `\n━━━━━━━━━━━━━━━━━━━━\n⚠️ ${g('downloaded')}: ${ok.length}/${meta.tracks.length}\n❌ ${g('failed')}: ${failed.length}`;
+                        msg += '\n┃ ' + failed.slice(0, 8).map(f => '• ' + f.slice(0, 40)).join('\n┃ ');
+                    }
+                    await send(msg);
+                } finally { cleanupMusicJob(jobDir); }
+                return;
+            }
+
+            // ── Apple Music / Spotify single track ────────
+            if (det.kind === 'track') {
+                let meta;
+                try {
+                    meta = det.platform === 'apple' ? await getAppleMeta(url, det, 'track') : await getSpotifyMeta(url, det, 'track');
+                } catch (e) { await fail(`${g('could not read track')}: ${String(e.message || e).slice(0, 80)}`); return; }
+                if (!meta.title) { await fail(g('track not found or unavailable')); return; }
+
+                const platformLabel = det.platform === 'apple' ? 'Apple Music' : 'Spotify';
+                await send(`╔═〔 Catastrophe 〕═╗\n┣━〔 🔍 ꜱᴇᴀʀᴄʜɪɴɢ 〕━\n┃ 🎵 ${meta.title.slice(0, 60)}\n┃ 🎤 ${(meta.artist || '—').slice(0, 60)}\n┃ 📻 ${platformLabel} → YouTube\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
+
+                let ytCandidates;
+                try { ytCandidates = await searchYouTube(`${meta.title} ${meta.artist}`, 8); }
+                catch (e) { await fail(`${g('YouTube search failed')}: ${String(e.message || e).slice(0, 80)}`); return; }
+                if (!ytCandidates.length) { await fail(g('no YouTube results found')); return; }
+
+                const best = pickBestYouTubeMatch(ytCandidates, meta.title, meta.artist, meta.duration);
+                if (!best) { await fail(g('no suitable YouTube match found')); return; }
+                const ytUrl = `https://www.youtube.com/watch?v=${best.id}`;
+
+                jobDir = newMusicJobDir();
+                try {
+                    const { filePath, ext, size } = await downloadYouTubeAudio(ytUrl, jobDir + '/tracks/' + sanitizeFile(meta.title).slice(0, 50));
+                    const buf = fs.readFileSync(filePath);
+                    await this.socket.sendMessage(chat, {
+                        audio: buf,
+                        mimetype: MUSIC_AUDIO_MIME[ext] || 'audio/mpeg',
+                        fileName: sanitizeFile(meta.title).slice(0, 60) + ext,
+                        caption:
+                            `🎵 *${meta.title.slice(0, 60)}*\n` +
+                            `🎤 ${(meta.artist || '—').slice(0, 60)}\n` +
+                            `📻 ${platformLabel} → YouTube (${best.title.slice(0, 50)})`
+                    });
+                    await send(`✅ *${meta.title.slice(0, 50)}*\n📦 ${fmtSize(size)}\n📻 ${platformLabel} → YouTube • ${g('best audio')}`);
+                } finally { cleanupMusicJob(jobDir); }
+                return;
+            }
+
+            // ── Apple Music / Spotify playlist ────────────
+            let meta;
+            try {
+                meta = det.platform === 'apple' ? await getAppleMeta(url, det, 'playlist') : await getSpotifyMeta(url, det, 'playlist');
+            } catch (e) { await fail(`${g('could not read playlist')}: ${String(e.message || e).slice(0, 80)}`); return; }
+            if (!meta.tracks.length) { await fail(g('playlist is empty or unavailable')); return; }
+
+            const platformLabel = det.platform === 'apple' ? 'Apple Music' : 'Spotify';
+            const totalTracks = meta.tracks.length;
+            if (totalTracks > MUSIC_MAX_TRACKS) {
+                await send(`⚠️ ${g('playlist contains more than')} ${MUSIC_MAX_TRACKS} ${g('tracks. only the first')} ${MUSIC_MAX_TRACKS} ${g('will be processed.')}`);
+            }
+            await send(`╔═〔 Catastrophe 〕═╗\n┣━〔 🎵 ᴘʟᴀʏʟɪꜱᴛ 〕━\n┃ ${g('processing')} ${meta.tracks.length} ${g('tracks')}...\n┃ 📻 ${platformLabel} → YouTube\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
+            jobDir = newMusicJobDir();
+            try {
+                const ok = [], failed = [];
+                for (let i = 0; i < meta.tracks.length; i++) {
+                    const t = meta.tracks[i];
+                    let failReason = '';
+                    try {
+                        const ytCandidates = await searchYouTube(`${t.title} ${t.artist}`, 8);
+                        if (!ytCandidates.length) throw new Error('no YouTube results found');
+                        const best = pickBestYouTubeMatch(ytCandidates, t.title, t.artist, t.duration);
+                        if (!best) throw new Error('no suitable YouTube match (all candidates rejected)');
+                        const ytUrl = `https://www.youtube.com/watch?v=${best.id}`;
+                        const fn = String(t.trackNumber || i + 1).padStart(2, '0') + ' - ' + sanitizeFile(t.title).slice(0, 55);
+                        const r = await downloadYouTubeAudio(ytUrl, jobDir + '/tracks/' + fn);
+                        ok.push({ name: fn + r.ext, path: r.filePath });
+                    } catch (e) {
+                        failReason = e.message || 'unknown error';
+                        failed.push({ title: t.title, artist: t.artist, trackNumber: t.trackNumber || i + 1, reason: failReason });
+                        console.warn(`[MUSIC] track ${t.trackNumber || i + 1} failed:`, failReason);
+                    }
+                    if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length}`);
+                }
+
+                if (!ok.length) {
+                    const txtPath = jobDir + '/failed_tracks.txt';
+                    const lines = [
+                        `Playlist: ${meta.name || platformLabel}`,
+                        '',
+                        'Failed Tracks:',
+                        ''
+                    ];
+                    for (const f of failed) {
+                        lines.push(`${f.trackNumber}. ${f.title} — ${f.artist || 'Unknown Artist'}`);
+                        lines.push(`   Reason: ${f.reason}`);
+                        lines.push('');
+                    }
+                    fs.writeFileSync(txtPath, lines.join('\n'));
+                    await this.socket.sendMessage(chat, { document: fs.readFileSync(txtPath), mimetype: 'text/plain', fileName: 'failed_tracks.txt' });
+                    await fail(`no tracks could be downloaded\n┃ ${g('no matching YouTube source found')}`);
+                    return;
+                }
+
+                const zipName = sanitizeFile(meta.name || `${platformLabel} Playlist`) + '.zip';
+                const zipPath = jobDir + '/' + zipName;
+                let zipSize;
+                try { zipSize = createZip(ok, zipPath); }
+                catch (e) { await fail(`zip creation failed: ${e.message}`); return; }
+                if (zipSize > MUSIC_MAX_FILE) { await fail(`zip too large: ${fmtSize(zipSize)}`); return; }
+
+                await this.socket.sendMessage(chat, { document: fs.readFileSync(zipPath), mimetype: 'application/zip', fileName: zipName });
+                let msg = `✅ *${g('playlist ready')}*\n📦 ${ok.length} ${g('tracks')} • ${fmtSize(zipSize)}\n📻 ${platformLabel}`;
+
+                if (failed.length) {
+                    const txtPath = jobDir + '/failed_tracks.txt';
+                    const lines = [
+                        `Playlist: ${meta.name || platformLabel}`,
+                        '',
+                        'Failed Tracks:',
+                        ''
+                    ];
+                    for (const f of failed) {
+                        lines.push(`${f.trackNumber}. ${f.title} — ${f.artist || 'Unknown Artist'}`);
+                        lines.push(`   Reason: ${f.reason}`);
+                        lines.push('');
+                    }
+                    fs.writeFileSync(txtPath, lines.join('\n'));
+                    await this.socket.sendMessage(chat, { document: fs.readFileSync(txtPath), mimetype: 'text/plain', fileName: 'failed_tracks.txt' });
+
+                    msg += `\n━━━━━━━━━━━━━━━━━━━━\n⚠️ ${g('downloaded')}: ${ok.length}/${meta.tracks.length}\n❌ ${g('failed')}: ${failed.length}`;
+                    msg += '\n┃ ' + failed.slice(0, 8).map(f => '• ' + f.title.slice(0, 40)).join('\n┃ ');
+                }
+                await send(msg);
+            } finally { cleanupMusicJob(jobDir); }
+        } catch (e) {
+            console.error('[MUSIC] fatal:', e.message);
+            await fail(`${g('unexpected error')}: ${String(e.message || e).slice(0, 80)}`);
+        } finally {
+            if (jobDir) cleanupMusicJob(jobDir);
+        }
     }
 
     async send(jid, text, mentions = []) {
@@ -4402,5 +5071,4 @@ app.get('/pair', requirePairToken, renderPairing);
 app.listen(PORT, () => {
     console.log(`\n[Dashboard] 🌐 Server running at http://localhost:${PORT}`);
 });
-
 
