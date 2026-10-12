@@ -1207,14 +1207,16 @@ class Session {
         this.self = null;
         this.didPair = false;
 
-        // ── pairing dashboard state ─────────────────
-        this.pairingCode = null;
-        this.pairingPhone = null;
-        this.pairingGeneratedTime = null;
-        this.pairingStatus = 'idle';
-        this.pairingLastUpdated = new Date();
+// ── pairing dashboard state ─────────────────
+    this.pairingCode = null;
+    this.pairingPhone = null;
+    this.pairingGeneratedTime = null;
+    this.pairingStatus = 'idle'; // idle, created, pending, connecting, connected, failed, expired
+    this.pairingLastUpdated = new Date();
+    this.pairingExpiresAt = null; // timestamp when pairing code expires (typically 5-10 min)
+    this.pairingReason = null; // human-readable failure/exit reason for frontend
 
-        this.nameLoops = new Map();
+    this.nameLoops = new Map();
         this.wordLoop = new Map();
         this.timeLoop = new Map(); // timenc — live clock NC
 
@@ -1270,6 +1272,40 @@ class Session {
         console.log('\n[catastrophe] PAIR CODE (send manually): ' + code + '\n');
     }
 
+    _cleanupPairingState() {
+        this.pairingCode = null;
+        this.pairingPhone = null;
+        this.pairingGeneratedTime = null;
+        this.pairingStatus = 'idle';
+        this.pairingExpiresAt = null;
+        this.pairingReason = null;
+        this.pairingLastUpdated = new Date();
+    }
+
+    isPairingExpired() {
+        return this.pairingExpiresAt && Date.now() > this.pairingExpiresAt;
+    }
+
+    isPairingActive() {
+        return this.pairingCode && this.pairingStatus === 'pending' && !this.isPairingExpired();
+    }
+
+    // Single source of truth for what the pairing page should show for this session
+    getPairingView() {
+        const st = this.online && this.self ? 'connected' : (this.pairingStatus || 'idle');
+        if (!this.online && st === 'idle' && !this.pairingCode) return null;
+        return {
+            id: this.id,
+            phone: this.pairingPhone || this.phone || null,
+            code: this.pairingCode || null,
+            status: st,
+            reason: this.pairingReason || null,
+            generatedTime: this.pairingGeneratedTime || null,
+            expiresAt: this.pairingExpiresAt || null,
+            lastUpdated: this.pairingLastUpdated || null
+        };
+    }
+
     async init() {
         try {
             const authDir = PATH_AUTH(this.id);
@@ -1309,7 +1345,9 @@ class Session {
                         this.pairingPhone = this.phone;
                         this.pairingGeneratedTime = new Date();
                         this.pairingStatus = 'pending';
+                        this.pairingReason = null;
                         this.pairingLastUpdated = new Date();
+                        this.pairingExpiresAt = Date.now() + 10 * 60 * 1000; // 10 minutes expiry
 
                         process.stdout.write('\n==============================\n');
                         process.stdout.write('  catastrophe PAIR CODE\n');
@@ -1321,7 +1359,8 @@ class Session {
                     } catch (e) {
                         console.error(`[${this.id}] pair code err:`, e.message);
                         this.didPair = false; // allow retry on next connection event
-                        this.pairingStatus = 'error';
+                        this.pairingStatus = 'failed';
+                        this.pairingReason = 'Could not request pairing code: ' + e.message;
                         this.pairingLastUpdated = new Date();
                     }
                 }
@@ -1329,8 +1368,19 @@ class Session {
                 if (connection === 'close') {
                     const code = (lastDisconnect?.error instanceof Boom) ? lastDisconnect.error.output.statusCode : 500;
                     this.online = false;
-                    this.pairingStatus = 'closed';
-                    this.pairingLastUpdated = new Date();
+
+                    // Pairing lifecycle on close — keep state visible for the dashboard;
+                    // Hub.startPairingCleanup() clears it after a grace period.
+                    if (!this.self && this.pairingCode) {
+                        if (code === DisconnectReason.loggedOut || code === 401) {
+                            this.pairingStatus = 'failed';
+                            this.pairingReason = 'Pairing rejected — logged out';
+                        } else {
+                            this.pairingStatus = 'connecting';
+                            this.pairingReason = `Connection closed (code ${code}) — retrying`;
+                        }
+                        this.pairingLastUpdated = new Date();
+                    }
 
                     console.log(`[${this.id}] closed — code ${code}`);
                     if (code === DisconnectReason.loggedOut || code === 401) {
@@ -1348,8 +1398,10 @@ class Session {
                 } else if (connection === 'open') {
                     this.online = true;
                     this.self = this.socket.user.id.split(':')[0] + '@s.whatsapp.net';
-                    this.pairingStatus = 'completed';
+                    this.pairingStatus = 'connected';
                     this.pairingCode = null;
+                    this.pairingExpiresAt = null;
+                    this.pairingReason = null;
                     this.pairingLastUpdated = new Date();
 
                     console.log(`[${this.id}] ✅ connected — ${this.self}`);
@@ -3829,370 +3881,61 @@ class Hub {
     unlink(id) {
         if (this.sessions.has(id)) { this.router.detach(id); this.sessions.delete(id); this._save(); }
     }
-}
 
-// ═════════════════════════════════════════════
-//  HEARTBEAT ENGINE
-//  ─ completely isolated health monitor
-//  ─ owns its own state, timer, config, and
-//    error handling — touches nothing else
-//  ─ interface: heartbeat.start(hub)
-//              heartbeat.stop()
-//              heartbeat.status()
-// ═════════════════════════════════════════════
-class Heartbeat {
-    // ── default configuration ────────────────────────────────────────
-    static DEFAULTS = {
-        enabled: true,          // master switch — set false to disable entirely
-        intervalMs: 5 * 60 * 1000, // 5 minutes between beats
-        selfTest: true,          // send HB:&lt;timestamp&gt; to self then delete it
-        logging: true,          // print [Heartbeat] lines to console
-        reconnectThreshold: 3,             // consecutive failures before 1 reconnect attempt
-    };
+    // ─────────────────────────────────────────────
+    //  PAIRING CLEANUP — removes stale/failed pairings
+    // ─────────────────────────────────────────────
+    startPairingCleanup(intervalMs = 60000) {
+        this._cleanupInterval = setInterval(() => {
+            const now = Date.now();
+            for (const [id, session] of this.sessions) {
+                // Skip connected sessions - never clean those up
+                if (session.online && session.self) continue;
 
-    // ────────────────────────────────────────────────────────────────
-    constructor(options = {}) {
-        // merge caller options with defaults — caller wins on conflicts
-        const cfg = { ...Heartbeat.DEFAULTS, ...options };
+                const st = session.pairingStatus;
+                const age = now - new Date(session.pairingLastUpdated).getTime();
+                const GRACE = 5 * 60 * 1000; // 5 minute grace period
 
-        // ── private configuration (immutable after construction) ─────
-        this._enabled = cfg.enabled;
-        this._intervalMs = cfg.intervalMs;
-        this._selfTest = cfg.selfTest;
-        this._logging = cfg.logging;
-        this._reconnectThreshold = cfg.reconnectThreshold;
+                // 1) Pending/connecting code past its expiry → mark EXPIRED (visible to UI)
+                if ((st === 'pending' || st === 'connecting') && session.isPairingExpired()) {
+                    console.log(`[Hub] Pairing code expired for ${id} — marking EXPIRED`);
+                    session.pairingStatus = 'expired';
+                    session.pairingCode = null;
+                    session.pairingReason = 'Pairing code expired — generate a new one';
+                    session.pairingLastUpdated = new Date();
+                    session.pairingExpiresAt = null;
+                    this._save();
+                    continue;
+                }
 
-        // ── private runtime state ────────────────────────────────────
-        this._hub = null;   // set by start(); never written externally
-        this._timer = null;   // setInterval handle
-        this._running = false;
-        this._startedAt = null;   // Date when start() was called
+                // 2) Terminal-but-visible states (failed/expired/closed) → purge after grace period
+                if (st && ['failed', 'expired', 'closed', 'error'].includes(st) && age > GRACE) {
+                    console.log(`[Hub] Cleaning up stale pairing for ${id} (${st})`);
+                    session._cleanupPairingState();
+                    this._save();
+                    continue;
+                }
 
-        // ── private statistics ───────────────────────────────────────
-        this._tick = 0;    // total beats fired
-        this._successCount = 0;    // beats where all checks passed
-        this._failureCount = 0;    // beats where something was wrong
-        this._consecutiveFailures = 0;    // resets to 0 on any success
-        this._lastSuccess = null; // Date of last successful beat
-        this._lastFailure = null; // Date of last failed beat
-        this._lastStatus = 'stopped'; // 'idle'|'ok'|'degraded'|'error'|'stopped'
-        this._reconnectAttempts = 0;    // total reconnect attempts ever
-    }
-
-    // ═══════════════════════════════════════════
-    //  PUBLIC INTERFACE
-    // ═══════════════════════════════════════════
-
-    /**
-     * Start the heartbeat engine.
-     * @param {Hub} hub — the Hub instance created at bot startup.
-     * Calling start() multiple times is completely safe — subsequent calls are no-ops.
-     */
-    start(hub) {
-        if (this._running) {
-            this._log('warn', 'already running — ignoring duplicate start()');
-            return;
-        }
-        if (!this._enabled) {
-            this._log('info', 'disabled by configuration — skipping start()');
-            return;
-        }
-        this._hub = hub;
-        this._running = true;
-        this._startedAt = new Date();
-        this._lastStatus = 'idle';
-
-        // Arrow wrapper + .catch() prevents any unhandled rejection
-        // from escaping into Node.js's unhandledRejection handler.
-        this._timer = setInterval(
-            () => this._beat().catch(e => this._onError(e)),
-            this._intervalMs
-        );
-
-        this._log('info',
-            `✅ started` +
-            ` | interval: ${this._intervalMs / 1000}s` +
-            ` | selfTest: ${this._selfTest}` +
-            ` | reconnectAt: ${this._reconnectThreshold} consecutive failures`
-        );
-    }
-
-    /**
-     * Stop the heartbeat engine.
-     * Safe to call multiple times. Clears the internal timer.
-     */
-    stop() {
-        if (!this._running) return;
-        clearInterval(this._timer);
-        this._timer = null;
-        this._running = false;
-        this._lastStatus = 'stopped';
-        this._log('info', '🛑 stopped');
-    }
-
-    /**
-     * Return a plain read-only snapshot of the current health engine state.
-     * This object can be exposed directly through a bot command.
-     * This method must NEVER throw.
-     */
-    status() {
-        let connectedSessions = 0;
-        let totalSessions = 0;
-        try {
-            if (this._hub) {
-                const all = this._hub.router.getAll();
-                totalSessions = all.length;
-                connectedSessions = all.filter(s => s.online).length;
-            }
-        } catch { /* status() must never throw */ }
-
-        const uptimeSec = this._startedAt
-            ? Math.floor((Date.now() - this._startedAt.getTime()) / 1000)
-            : 0;
-
-        return {
-            // control
-            running: this._running,
-            enabled: this._enabled,
-            interval: this._intervalMs,
-            // timing
-            lastSuccess: this._lastSuccess,
-            lastFailure: this._lastFailure,
-            uptime: uptimeSec,
-            // counters
-            successCount: this._successCount,
-            failureCount: this._failureCount,
-            consecutiveFailures: this._consecutiveFailures,
-            reconnectAttempts: this._reconnectAttempts,
-            // live topology (read from hub at call time)
-            connectedSessions,
-            totalSessions,
-            // summary
-            lastStatus: this._lastStatus,
-        };
-    }
-
-    // ═══════════════════════════════════════════
-    //  INTERNAL BEAT — fires every intervalMs
-    // ═══════════════════════════════════════════
-
-    async _beat() {
-        this._tick++;
-        const now = new Date();
-        const ts = now.toISOString();
-
-        try {
-            // ── prerequisite: hub must be set ────────────────────────
-            if (!this._hub) {
-                await this._recordFailure('no hub reference', null, ts);
-                return;
-            }
-
-            // ── prerequisite: sessions must exist ────────────────────
-            const sessions = this._hub.router.getAll();
-            if (!sessions.length) {
-                this._lastStatus = 'idle';
-                this._log('info', `💓 tick #${this._tick} @ ${ts} | no sessions yet — idle`);
-                return;
-            }
-
-            // ── check every session individually ─────────────────────
-            let healthyCount = 0;
-            let firstUnhealthy = null;
-
-            for (const s of sessions) {
-                const ok = this._checkSession(s);
-                if (ok) {
-                    healthyCount++;
-                    // ── self-test on healthy sessions ─────────────────
-                    if (this._selfTest) {
-                        try {
-                            await this._runSelfTest(s, ts);
-                        } catch (stErr) {
-                            // self-test failure degrades this session's health
-                            this._log('warn', `  [${s.id}] self-test threw: ${stErr?.message}`);
-                            healthyCount--;
-                            if (!firstUnhealthy) firstUnhealthy = s;
-                        }
-                    }
-                } else {
-                    if (!firstUnhealthy) firstUnhealthy = s;
+                // 3) 'connecting' retry with no expiry set (code request never succeeded) → grace
+                if (st === 'connecting' && !session.pairingExpiresAt && age > GRACE) {
+                    console.log(`[Hub] Cleaning up stuck connecting pairing for ${id}`);
+                    session._cleanupPairingState();
+                    this._save();
                 }
             }
-
-            // ── compute aggregate outcome ─────────────────────────────
-            const total = sessions.length;
-            const online = sessions.filter(s => s.online).length;
-
-            if (healthyCount > 0) {
-                this._lastStatus = (online === total) ? 'ok' : 'degraded';
-                this._recordSuccess(online, total, ts);
-            } else {
-                this._lastStatus = 'degraded';
-                await this._recordFailure(
-                    `0/${total} sessions passed health check`,
-                    firstUnhealthy,
-                    ts
-                );
-            }
-
-        } catch (e) {
-            // Outer safety net — catches anything _runSelfTest or the loop missed
-            this._onError(e);
-        }
+        }, intervalMs);
     }
 
-    // ── SESSION HEALTH CHECK ─────────────────────────────────────────
-
-    /**
-     * Verify three prerequisites for a session.
-     * Returns true only if all three pass.
-     * Read-only — never writes to the session.
-     */
-    _checkSession(s) {
-        // 1. socket must exist
-        if (!s.socket) {
-            this._log('warn', `  [${s.id}] ✗ socket is null`);
-            return false;
+    stopPairingCleanup() {
+        if (this._cleanupInterval) {
+            clearInterval(this._cleanupInterval);
+            this._cleanupInterval = null;
         }
-        // 2. connection must be flagged open
-        if (!s.online) {
-            this._log('warn', `  [${s.id}] ✗ connection is closed (online=false)`);
-            return false;
-        }
-        // 3. self JID must be resolved (means pairing completed)
-        if (!s.self) {
-            this._log('warn', `  [${s.id}] ✗ self JID not resolved (still pairing?)`);
-            return false;
-        }
-        return true;
-    }
-
-    // ── SELF-TEST ────────────────────────────────────────────────────
-
-    /**
-     * Send a unique HB:&lt;timestamp&gt; to self, wait 2 s, then delete it for everyone.
-      * Deletion failure is non-fatal — logged only.
-      * Send failure re-throws so the caller can record it as a failure.
-     */
-    async _runSelfTest(session, ts) {
-        let sentKey = null;
-        const hbMsg = `HB:${Date.now()}`;
-        try {
-            // send unique heartbeat message to self
-            const result = await session.socket.sendMessage(session.self, { text: hbMsg });
-            sentKey = result?.key ?? null;
-            this._log('info', `  [${session.id}] self-test message sent: ${hbMsg}`);
-        } catch (sendErr) {
-            this._log('warn', `  [${session.id}] self-test send failed: ${sendErr?.message}`);
-            throw sendErr; // caller handles failure counting
-        }
-
-        // wait ~2 seconds before deleting
-        await new Promise(r => setTimeout(r, 2000));
-
-        // delete for everyone — failure here is non-fatal
-        if (sentKey) {
-            try {
-                await session.socket.sendMessage(session.self, { delete: sentKey });
-                this._log('info', `  [${session.id}] self-test message deleted ✓`);
-            } catch (delErr) {
-                // deletion failure: log only, do NOT count as a heartbeat failure
-                this._log('warn', `  [${session.id}] self-test delete failed (non-fatal): ${delErr?.message}`);
-            }
-        }
-    }
-
-    // ── RECONNECT ────────────────────────────────────────────────────
-
-    /**
-     * Attempt ONE graceful reconnect of the specific affected session.
-     * Never reconnects all sessions.
-     * Never throws — failure is logged and heartbeat continues.
-     */
-    async _attemptReconnect(session) {
-        if (!session) {
-            this._log('warn', 'reconnect skipped — no affected session reference');
-            return false;
-        }
-        this._reconnectAttempts++;
-        this._log('warn',
-            `🔄 [${session.id}] graceful reconnect #${this._reconnectAttempts} triggered` +
-            ` (${this._consecutiveFailures} consecutive failures)`
-        );
-        try {
-            // session.init() is the existing Baileys reconnect path.
-            // We call it exactly once, on the single affected session only.
-            await session.init();
-            this._log('info', `  [${session.id}] reconnect initiated — Baileys will handle re-auth`);
-            return true;
-        } catch (e) {
-            this._log('error', `  [${session.id}] reconnect failed: ${e?.message}`);
-            // Heartbeat NEVER stops the bot. Continue monitoring.
-            return false;
-        }
-    }
-
-    // ── STATISTICS HELPERS ───────────────────────────────────────────
-
-    _recordSuccess(online, total, ts) {
-        this._successCount++;
-        this._consecutiveFailures = 0; // reset streak
-        this._lastSuccess = new Date();
-        this._log('info',
-            `💓 tick #${this._tick} @ ${ts}` +
-            ` | sessions: ${online}/${total} online` +
-            ` | status: ${this._lastStatus}` +
-            ` | ✅ ${this._successCount}  ❌ ${this._failureCount}`
-        );
-    }
-
-    async _recordFailure(reason, affectedSession, ts) {
-        this._failureCount++;
-        this._consecutiveFailures++;
-        this._lastFailure = new Date();
-        this._lastStatus = 'degraded';
-
-        this._log('warn',
-            `⚠️  tick #${this._tick} @ ${ts}` +
-            ` | FAIL: ${reason}` +
-            ` | consecutive: ${this._consecutiveFailures}/${this._reconnectThreshold}` +
-            ` | total failures: ${this._failureCount}`
-        );
-
-        // ── reconnect threshold check ─────────────────────────────────
-        if (this._consecutiveFailures >= this._reconnectThreshold) {
-            const ok = await this._attemptReconnect(affectedSession);
-            if (ok) {
-                // reset streak only on successful reconnect initiation
-                this._consecutiveFailures = 0;
-            }
-            // either way: heartbeat timer continues, bot never exits
-        }
-    }
-
-    // ── LOGGING ──────────────────────────────────────────────────────
-
-    _log(level, msg) {
-        if (!this._logging) return;
-        if (level === 'error') console.error(`[Heartbeat] ❌ ${msg}`);
-        else if (level === 'warn') console.warn(`[Heartbeat] ⚠️  ${msg}`);
-        else console.log(`[Heartbeat] ${msg}`);
-    }
-
-    // ── TOP-LEVEL ERROR HANDLER ──────────────────────────────────────
-    // Triple safety net — swallows any exception that escapes _beat().
-    // The bot MUST NEVER crash because of the heartbeat engine.
-    _onError(e) {
-        this._failureCount++;
-        this._consecutiveFailures++;
-        this._lastFailure = new Date();
-        this._lastStatus = 'error';
-        this._log('error', `exception on tick #${this._tick}: ${e?.message ?? String(e)}`);
-        // Intentionally swallowed — next tick will fire normally.
     }
 }
 
+// ─────────────────────────────────────────────
+//  START
 // ─────────────────────────────────────────────
 //  START
 // ─────────────────────────────────────────────
@@ -4240,19 +3983,13 @@ process.on('unhandledRejection', (reason) => {
 
 const hub = new Hub();
 await hub.boot();
+hub.startPairingCleanup(); // Start automatic pairing cleanup
 rl.close();
 
 console.log(`\n  ✅  Catastrophe 𝗕𝗢𝗧 𝟰𝗫𝟰 𝗩𝟯 — ʟɪᴠᴇ`);
 console.log(`  →   ${PREFIX}admin  →  ᴅᴍ ᴍᴇ ᴛᴏ ᴄʟᴀɪᴍ ᴏᴡɴᴇʀ 🔐`);
 console.log(`  →   ${PREFIX}menus   →  ꜱᴇɴᴅ ɪɴ ɢʀᴏᴜᴘ ꜰᴏʀ ᴄᴏᴍᴍᴀɴᴅꜱ ⚡`);
 console.log(`  →   ${PREFIX}addbot →  ᴀᴅᴅ ᴍᴏʀᴇ ʙᴏᴛꜱ ꜰᴏʀ ꜱᴘᴇᴇᴅ 🚀\n`);
-
-// ─────────────────────────────────────────────
-//  HEARTBEAT — start after bot is fully booted
-//  Completely optional: comment out to disable.
-// ─────────────────────────────────────────────
-const heartbeat = new Heartbeat();
-heartbeat.start(hub);
 
 // ─────────────────────────────────────────────
 //  DASHBOARD WEB SERVER — modern responsive UI
@@ -4280,7 +4017,6 @@ function renderDashboard(req, res) {
     const connected = sessions.filter(s => s.online).length;
     const total = sessions.length;
     const pending = sessions.filter(s => !s.online && s.pairingCode);
-    const refreshInterval = sessions.some(s => s.pairingStatus === 'pending') ? 30 : 60;
 
     let botStatusHtml = '';
     if (total === 0) {
@@ -4291,18 +4027,6 @@ function renderDashboard(req, res) {
         botStatusHtml = '<span class="status-pill hb-degraded">Degraded</span>';
     } else {
         botStatusHtml = '<span class="status-pill offline">Offline</span>';
-    }
-
-    const hbStatus = heartbeat.status();
-    let hbStatusHtml = '';
-    if (!hbStatus.running) {
-        hbStatusHtml = '<span class="status-pill offline">Stopped</span>';
-    } else if (hbStatus.lastStatus === 'ok') {
-        hbStatusHtml = '<span class="status-pill hb-ok">Healthy</span>';
-    } else if (hbStatus.lastStatus === 'degraded' || hbStatus.lastStatus === 'idle') {
-        hbStatusHtml = '<span class="status-pill hb-degraded">Degraded</span>';
-    } else {
-        hbStatusHtml = '<span class="status-pill hb-error">Error</span>';
     }
 
     const platform = IS_WINDOWS ? 'Windows' : IS_LINUX ? 'Linux' : process.platform;
@@ -4353,7 +4077,32 @@ function renderDashboard(req, res) {
             box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
             animation: fadeIn 0.8s ease-out;
             position: relative;
+            overflow: hidden;
         }
+
+        .dashboard-container::before {
+            content: '';
+            position: absolute;
+            top: -120px;
+            right: -120px;
+            width: 300px;
+            height: 300px;
+            background: radial-gradient(circle, rgba(139, 92, 246, 0.18) 0%, transparent 70%);
+            pointer-events: none;
+        }
+
+        .dashboard-container::after {
+            content: '';
+            position: absolute;
+            bottom: -140px;
+            left: -140px;
+            width: 320px;
+            height: 320px;
+            background: radial-gradient(circle, rgba(99, 102, 241, 0.14) 0%, transparent 70%);
+            pointer-events: none;
+        }
+
+        .dashboard-container > * { position: relative; z-index: 1; }
 
         @keyframes fadeIn {
             from { opacity: 0; transform: translateY(20px); }
@@ -4529,6 +4278,26 @@ function renderDashboard(req, res) {
             font-weight: 500;
             color: #A855F7;
         }
+
+        :focus-visible {
+            outline: 2px solid #A855F7;
+            outline-offset: 2px;
+        }
+
+        @media (max-width: 480px) {
+            .dashboard-container { padding: 1.5rem 1.1rem; border-radius: 20px; }
+            .header h1 { font-size: 1.7rem; }
+            .stat-card { flex-direction: column; align-items: flex-start; gap: 0.6rem; padding: 1rem 1.15rem; }
+            .btn-group { flex-direction: column; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
     </style>
 </head>
 <body>
@@ -4544,15 +4313,15 @@ function renderDashboard(req, res) {
                     <span class="stat-icon">🟢</span>
                     <span class="stat-label">Bot Status</span>
                 </div>
-                <div class="stat-value">${botStatusHtml}</div>
+                <div class="stat-value" id="bot-status-value">${botStatusHtml}</div>
             </div>
 
             <div class="stat-card">
                 <div class="stat-info">
-                    <span class="stat-icon">❤️</span>
-                    <span class="stat-label">Heartbeat Status</span>
+                    <span class="stat-icon">🔑</span>
+                    <span class="stat-label">Pending Pairings</span>
                 </div>
-                <div class="stat-value">${hbStatusHtml}</div>
+                <div class="stat-value" id="pending-value">${pending.length}</div>
             </div>
 
             <div class="stat-card">
@@ -4568,7 +4337,7 @@ function renderDashboard(req, res) {
                     <span class="stat-icon">📡</span>
                     <span class="stat-label">Connected Sessions</span>
                 </div>
-                <div class="stat-value">${connected} / ${total}</div>
+                <div class="stat-value" id="sessions-value">${connected} / ${total}</div>
             </div>
 
             <div class="stat-card">
@@ -4603,7 +4372,7 @@ function renderDashboard(req, res) {
 
         <div class="footer">
             <div>catastrophe-BOT-4X4-V3 © 2026</div>
-            <div class="countdown">Refreshing in <span id="timer">${refreshInterval}</span>s...</div>
+            <div class="countdown">Updating in <span id="timer">5</span>s...</div>
         </div>
     </div>
 
@@ -4621,21 +4390,52 @@ function renderDashboard(req, res) {
             return parts.join(' ');
         }
 
-        const bootTs = ${bootTimestamp};
-        let count = ${refreshInterval};
+        let bootTs = ${bootTimestamp};
         const timerEl = document.getElementById('timer');
         const uptimeEl = document.getElementById('uptime-value');
         const timeEl = document.getElementById('server-time-value');
+        const sessionEl = document.getElementById('sessions-value');
+        const botStatusEl = document.getElementById('bot-status-value');
+        const pendingEl = document.getElementById('pending-value');
+        let nextPoll = 5;
+
+        function formatBotStatus(total, connected) {
+            if (total === 0) return '<span class="status-pill offline">No Sessions</span>';
+            if (connected === total) return '<span class="status-pill online">Online</span>';
+            if (connected > 0) return '<span class="status-pill hb-degraded">Degraded</span>';
+            return '<span class="status-pill offline">Offline</span>';
+        }
+
+        async function pollStatus() {
+            try {
+                const r = await fetch('/api/dashboard/status');
+                if (!r.ok) return;
+                const d = await r.json();
+                sessionEl.textContent = d.connected + ' / ' + d.total;
+                botStatusEl.innerHTML = formatBotStatus(d.total, d.connected);
+                pendingEl.textContent = d.pendingCount;
+                const elapsed = Math.floor(d.uptime);
+                uptimeEl.textContent = formatUptime(elapsed);
+                timeEl.textContent = new Date(d.serverTime).toLocaleString();
+                bootTs = Date.now() - Math.floor(d.uptime * 1000);
+            } catch (e) { /* transient network error — keep last known state */ }
+        }
+
         setInterval(() => {
-            count--;
-            timerEl.textContent = count;
-            if (count <= 0) {
-                window.location.reload();
-            }
+            nextPoll--;
+            timerEl.textContent = Math.max(nextPoll, 0);
             const elapsed = Math.floor((Date.now() - bootTs) / 1000);
             uptimeEl.textContent = formatUptime(elapsed);
             timeEl.textContent = new Date().toLocaleString();
+            if (nextPoll <= 0) {
+                nextPoll = 5;
+                if (!document.hidden) pollStatus();
+            }
         }, 1000);
+
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) { nextPoll = 0; }
+        });
     </script>
 </body>
 </html>`;
@@ -4644,44 +4444,68 @@ function renderDashboard(req, res) {
 
 function renderPairing(req, res) {
     const sessions = hub.router.getAll();
-    const pending = sessions.filter(s => !s.online && s.pairingCode);
-    const refreshInterval = sessions.some(s => s.pairingStatus === 'pending') ? 30 : 60;
     const token = req.query.token || '';
 
-    let cardsHtml = '';
-    for (const s of pending) {
-        const phone = s.pairingPhone || s.phone || 'N/A';
-        const code = s.pairingCode || '';
-        const genTime = s.pairingGeneratedTime ? new Date(s.pairingGeneratedTime).toLocaleString() : 'N/A';
-        const status = s.pairingStatus || 'pending';
-        const lastUpd = s.pairingLastUpdated ? new Date(s.pairingLastUpdated).toLocaleString() : 'N/A';
+    // Render all pairing lifecycle states server-side; client polls for updates
+    const views = sessions.map(s => s.getPairingView()).filter(Boolean);
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const STATUS_META = {
+        pending:    { label: 'PENDING',    cls: 'pending' },
+        connecting: { label: 'CONNECTING', cls: 'connecting' },
+        connected:  { label: 'CONNECTED',  cls: 'connected' },
+        failed:     { label: 'FAILED',     cls: 'failed' },
+        expired:    { label: 'EXPIRED',    cls: 'expired' },
+        closed:     { label: 'DISCONNECTED', cls: 'closed' },
+        idle:       { label: 'DISCONNECTED', cls: 'closed' }
+    };
 
-        cardsHtml += `
-            <div class="pair-card">
-                <div class="session-badge">Session: ${s.id}</div>
-                <div class="phone-display">📱 +${phone}</div>
+    let cardsHtml = '';
+    for (const v of views) {
+        const meta = STATUS_META[v.status] || STATUS_META.idle;
+        const phone = v.phone ? '+' + esc(v.phone) : 'N/A';
+        const code = v.code || '';
+        const genTime = v.generatedTime ? new Date(v.generatedTime).toLocaleString() : 'N/A';
+        const lastUpd = v.lastUpdated ? new Date(v.lastUpdated).toLocaleString() : 'N/A';
+        const reasonHtml = v.reason ? `<div class="pair-reason">${esc(v.reason)}</div>` : '';
+        const codeBlock = code ? `
                 <div class="code-container">
                     <div class="code-label">PAIRING CODE</div>
-                    <div class="code-value" id="code-${s.id}">${code}</div>
-                    <button class="btn-copy" onclick="copyCode('${code}', '${s.id}')" id="btn-${s.id}">📋 Copy Code</button>
+                    <div class="code-value" id="code-${esc(v.id)}">${esc(code)}</div>
+                    <button class="btn-copy" type="button" onclick="copyCode(this)" data-code="${esc(code)}" id="btn-${esc(v.id)}">📋 Copy Code</button>
+                </div>` : `
+                <div class="code-container code-empty">
+                    <div class="code-label">PAIRING CODE</div>
+                    <div class="code-value code-na">—</div>
+                </div>`;
+
+        cardsHtml += `
+            <article class="pair-card" data-session="${esc(v.id)}">
+                <div class="pair-card-top">
+                    <div class="session-badge">Session: ${esc(v.id)}</div>
+                    <span class="status-badge ${meta.cls}" role="status" aria-label="Status: ${meta.label}">
+                        <span class="status-dot" aria-hidden="true"></span>${meta.label}
+                    </span>
                 </div>
+                <div class="phone-display">📱 ${phone}</div>
+                ${codeBlock}
+                ${reasonHtml}
                 <div class="meta-grid">
                     <div class="meta-item">
-                        <div class="meta-label">Generated Time</div>
+                        <div class="meta-label">Generated</div>
                         <div class="meta-val">${genTime}</div>
-                    </div>
-                    <div class="meta-item">
-                        <div class="meta-label">Status</div>
-                        <div class="meta-val"><span class="status-badge pending">${status}</span></div>
                     </div>
                     <div class="meta-item">
                         <div class="meta-label">Last Updated</div>
                         <div class="meta-val">${lastUpd}</div>
                     </div>
                 </div>
-            </div>
+            </article>
         `;
     }
+
+    const emptyHtml = views.length === 0
+        ? '<div class="empty-state" id="empty-state">No active pairing codes. Generate one above.</div>'
+        : '';
 
     const html = `<!DOCTYPE html>
 <html lang="en">
@@ -4884,17 +4708,109 @@ function renderPairing(req, res) {
         .meta-label { color: #6B7280; font-weight: 500; }
         .meta-val { font-weight: 600; color: #D1D5DB; }
         .status-badge {
-            display: inline-block;
-            padding: 0.15rem 0.5rem;
-            border-radius: 6px;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.2rem 0.6rem;
+            border-radius: 999px;
             font-size: 0.75rem;
-            font-weight: 600;
+            font-weight: 700;
+            letter-spacing: 0.5px;
             text-transform: uppercase;
+            border: 1px solid transparent;
+        }
+        .status-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: currentColor;
+            flex-shrink: 0;
         }
         .status-badge.pending {
             background: rgba(245, 158, 11, 0.15);
             color: #FBBF24;
-            border: 1px solid rgba(245, 158, 11, 0.25);
+            border-color: rgba(245, 158, 11, 0.3);
+        }
+        .status-badge.connecting {
+            background: rgba(96, 165, 250, 0.15);
+            color: #60A5FA;
+            border-color: rgba(96, 165, 250, 0.3);
+        }
+        .status-badge.connected {
+            background: rgba(16, 185, 129, 0.15);
+            color: #34D399;
+            border-color: rgba(16, 185, 129, 0.3);
+        }
+        .status-badge.failed {
+            background: rgba(239, 68, 68, 0.15);
+            color: #F87171;
+            border-color: rgba(239, 68, 68, 0.3);
+        }
+        .status-badge.expired {
+            background: rgba(156, 163, 175, 0.15);
+            color: #9CA3AF;
+            border-color: rgba(156, 163, 175, 0.3);
+        }
+        .status-badge.closed {
+            background: rgba(156, 163, 175, 0.1);
+            color: #9CA3AF;
+            border-color: rgba(156, 163, 175, 0.25);
+        }
+        .status-badge.connecting .status-dot,
+        .status-badge.pending .status-dot {
+            animation: pulseDot 1.4s ease-in-out infinite;
+        }
+        @keyframes pulseDot {
+            0%, 100% { opacity: 1; transform: scale(1); }
+            50% { opacity: 0.4; transform: scale(0.7); }
+        }
+        .pair-card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            margin-bottom: 1rem;
+        }
+        .pair-card-top .session-badge { margin-bottom: 0; }
+        .pair-reason {
+            background: rgba(239, 68, 68, 0.08);
+            border: 1px solid rgba(239, 68, 68, 0.2);
+            color: #FCA5A5;
+            border-radius: 10px;
+            padding: 0.6rem 0.85rem;
+            font-size: 0.85rem;
+            margin-bottom: 1.25rem;
+        }
+        .code-container.code-empty { opacity: 0.5; }
+        .code-value.code-na { color: #6B7280; }
+        .empty-state {
+            text-align: center;
+            color: #6B7280;
+            font-size: 0.95rem;
+            padding: 2rem 1rem;
+            border: 1px dashed rgba(255, 255, 255, 0.1);
+            border-radius: 16px;
+            margin-bottom: 1.5rem;
+        }
+        :focus-visible {
+            outline: 2px solid #A855F7;
+            outline-offset: 2px;
+        }
+        @media (max-width: 480px) {
+            .container { padding: 1.5rem 1.1rem; border-radius: 20px; }
+            .code-value { font-size: 2rem; letter-spacing: 2px; }
+            .header h1 { font-size: 1.6rem; }
+            .meta-grid { grid-template-columns: 1fr; }
+            .meta-item:nth-child(3) { grid-column: span 1; }
+            .pair-card-top { flex-direction: column; align-items: flex-start; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
         }
         .actions {
             display: flex;
@@ -4961,19 +4877,146 @@ function renderPairing(req, res) {
             <div id="status-msg" class="status-msg"></div>
         </div>
 
-        ${pending.length > 0 ? `<div class="section-title">Active Pairing Codes</div>` : ''}
-        ${cardsHtml}
+        <div class="section-title" id="section-title" ${views.length ? '' : 'hidden'}>Pairing Codes</div>
+        <div id="pair-cards" aria-live="polite">
+            ${cardsHtml}
+            ${emptyHtml}
+        </div>
 
         <div class="actions">
             <a href="/" class="btn btn-primary">🏠 Go to Dashboard</a>
         </div>
 
-        <div class="countdown">Refreshing in <span id="timer">${refreshInterval}</span>s...</div>
+        <div class="countdown" id="poll-indicator">Live updates every <span id="timer">2</span>s</div>
     </div>
 
     <script>
         let generating = false;
-        const token = '${token}';
+        const token = ${JSON.stringify(token)};
+
+        const STATUS_META = {
+            pending:    { label: 'PENDING',      cls: 'pending' },
+            connecting: { label: 'CONNECTING',   cls: 'connecting' },
+            connected:  { label: 'CONNECTED',    cls: 'connected' },
+            failed:     { label: 'FAILED',       cls: 'failed' },
+            expired:    { label: 'EXPIRED',      cls: 'expired' },
+            closed:     { label: 'DISCONNECTED', cls: 'closed' },
+            idle:       { label: 'DISCONNECTED', cls: 'closed' }
+        };
+
+        function esc(v) {
+            return String(v == null ? '' : v).replace(/[&<>"']/g, c => (
+                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+            ));
+        }
+
+        function cardHtml(v) {
+            const meta = STATUS_META[v.status] || STATUS_META.idle;
+            const phone = v.phone ? '+' + esc(v.phone) : 'N/A';
+            const code = v.code || '';
+            const genTime = v.generatedTime ? new Date(v.generatedTime).toLocaleString() : 'N/A';
+            const lastUpd = v.lastUpdated ? new Date(v.lastUpdated).toLocaleString() : 'N/A';
+            const reasonHtml = v.reason ? '<div class="pair-reason">' + esc(v.reason) + '</div>' : '';
+            const codeBlock = code
+                ? '<div class="code-container">' +
+                      '<div class="code-label">PAIRING CODE</div>' +
+                      '<div class="code-value" id="code-' + esc(v.id) + '">' + esc(code) + '</div>' +
+                      '<button class="btn-copy" type="button" onclick="copyCode(this)" data-code="' + esc(code) + '" id="btn-' + esc(v.id) + '">📋 Copy Code</button>' +
+                  '</div>'
+                : '<div class="code-container code-empty">' +
+                      '<div class="code-label">PAIRING CODE</div>' +
+                      '<div class="code-value code-na">—</div>' +
+                  '</div>';
+            return '<article class="pair-card" data-session="' + esc(v.id) + '">' +
+                '<div class="pair-card-top">' +
+                    '<div class="session-badge">Session: ' + esc(v.id) + '</div>' +
+                    '<span class="status-badge ' + meta.cls + '" role="status" aria-label="Status: ' + meta.label + '">' +
+                        '<span class="status-dot" aria-hidden="true"></span>' + meta.label +
+                    '</span>' +
+                '</div>' +
+                '<div class="phone-display">📱 ' + phone + '</div>' +
+                codeBlock + reasonHtml +
+                '<div class="meta-grid">' +
+                    '<div class="meta-item"><div class="meta-label">Generated</div><div class="meta-val">' + genTime + '</div></div>' +
+                    '<div class="meta-item"><div class="meta-label">Last Updated</div><div class="meta-val">' + lastUpd + '</div></div>' +
+                '</div>' +
+            '</article>';
+        }
+
+        function renderPairings(pairings) {
+            const container = document.getElementById('pair-cards');
+            const title = document.getElementById('section-title');
+            if (pairings.length === 0) {
+                container.innerHTML = '<div class="empty-state">No active pairing codes. Generate one above.</div>';
+                title.hidden = true;
+                return;
+            }
+            container.innerHTML = pairings.map(cardHtml).join('');
+            title.hidden = false;
+        }
+
+        // ── live polling: 2s while a pairing is in-flight, stops on terminal states/hidden tab ──
+        const POLL_MS = 2000;
+        let pollTimer = null;
+        let countdown = Math.ceil(POLL_MS / 1000);
+        let wantPolling = ${views.some(v => v.status === 'pending' || v.status === 'connecting') ? 'true' : 'false'};
+        const indicator = document.getElementById('poll-indicator');
+
+        async function fetchPairings() {
+            const r = await fetch('/api/pair/status?token=' + encodeURIComponent(token), { cache: 'no-store' });
+            if (!r.ok) throw new Error('status ' + r.status);
+            return (await r.json()).pairings || [];
+        }
+
+        function scheduleNext(ms) {
+            clearTimeout(pollTimer);
+            countdown = Math.ceil(ms / 1000);
+            pollTimer = setTimeout(pollTick, ms);
+        }
+
+        async function pollTick() {
+            if (!wantPolling) return;
+            if (document.hidden) { clearTimeout(pollTimer); pollTimer = null; return; } // visibilitychange resumes
+            try {
+                const pairings = await fetchPairings();
+                renderPairings(pairings);
+                const inFlight = pairings.some(p => p.status === 'pending' || p.status === 'connecting');
+                if (inFlight) {
+                    scheduleNext(POLL_MS); // keep polling — status not final yet
+                } else {
+                    stopPolling(); // CONNECTED / FAILED / EXPIRED / empty → stop, state is final
+                }
+            } catch (e) {
+                scheduleNext(5000); // transient error → retry slower, never fake status
+            }
+        }
+
+        function stopPolling() {
+            wantPolling = false;
+            clearTimeout(pollTimer);
+            pollTimer = null;
+            indicator.innerHTML = 'Status is final — <a href="#" onclick="resumePolling();return false;">check again</a>';
+        }
+
+        function resumePolling() {
+            wantPolling = true;
+            indicator.innerHTML = 'Updating in <span id="timer">' + Math.ceil(POLL_MS / 1000) + '</span>s...';
+            scheduleNext(POLL_MS);
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) { clearTimeout(pollTimer); pollTimer = null; }
+            else if (wantPolling && !pollTimer) { resumePolling(); }
+        });
+
+        setInterval(() => {
+            if (!pollTimer || document.hidden) return;
+            countdown--;
+            const t = document.getElementById('timer');
+            if (t) t.textContent = Math.max(countdown, 0);
+        }, 1000);
+
+        if (wantPolling) scheduleNext(POLL_MS); else stopPolling();
 
         async function handleGenerate() {
             if (generating) return;
@@ -4996,8 +5039,11 @@ function renderPairing(req, res) {
                 const data = await res.json();
                 if (data.success) {
                     msg.className = 'status-msg success';
-                    msg.textContent = '✅ Pairing code generated! Refreshing...';
-                    setTimeout(() => window.location.reload(), 1500);
+                    msg.textContent = '✅ Pairing code requested — waiting for it to appear...';
+                    generating = false;
+                    btn.disabled = false;
+                    btn.textContent = '⚡ Generate Pair Code';
+                    resumePolling(); // poll until the new PENDING code shows up (no full reload)
                 } else {
                     msg.className = 'status-msg error';
                     msg.textContent = '❌ ' + (data.error || 'Generation failed');
@@ -5014,17 +5060,9 @@ function renderPairing(req, res) {
             }
         }
 
-        let count = ${refreshInterval};
-        const timerEl = document.getElementById('timer');
-        setInterval(() => {
-            count--;
-            timerEl.textContent = count;
-            if (count <= 0) { window.location.reload(); }
-        }, 1000);
-
-        function copyCode(code, id) {
+        function copyCode(btn) {
+            const code = btn.getAttribute('data-code') || '';
             navigator.clipboard.writeText(code);
-            const btn = document.getElementById('btn-' + id);
             const oldText = btn.textContent;
             btn.textContent = '✅ Copied!';
             btn.style.color = '#34D399';
@@ -5063,6 +5101,39 @@ app.get('/api/pair/generate', requirePairToken, async (req, res) => {
     } catch (e) {
         res.json({ success: false, error: e.message });
     }
+});
+
+app.get('/api/pair/status', requirePairToken, (req, res) => {
+    const sessions = hub.router.getAll();
+    const pairings = sessions
+        .map(s => s.getPairingView())
+        .filter(Boolean);
+    res.json({
+        pairings, // all lifecycle states: pending, connecting, connected, failed, expired
+        pending: pairings.filter(p => p.status === 'pending'),
+        connected: pairings.filter(p => p.status === 'connected'),
+        failed: pairings.filter(p => ['failed', 'expired', 'closed', 'error'].includes(p.status)),
+        serverTime: Date.now()
+    });
+});
+
+app.get('/api/dashboard/status', (req, res) => {
+    const sessions = hub.router.getAll();
+    const connected = sessions.filter(s => s.online).length;
+    const pending = sessions.filter(s => !s.online && s.pairingCode && s.isPairingActive && s.isPairingActive());
+    res.json({
+        total: sessions.length,
+        connected,
+        pendingCount: pending.length,
+        uptime: process.uptime(),
+        serverTime: Date.now(),
+        sessions: sessions.map(s => ({
+            id: s.id,
+            online: !!s.online,
+            pairingStatus: s.pairingStatus || (s.pairingCode ? 'pending' : 'idle'),
+            hasCode: !!s.pairingCode
+        }))
+    });
 });
 
 app.get('/', renderDashboard);
