@@ -765,57 +765,631 @@ const searchYouTube = async (query, maxResults = 5) => {
         .filter(e => e && e.id);
 };
 
-const pickBestYouTubeMatch = (candidates, targetTitle, targetArtist, targetDuration) => {
-    const nTitle = normalizeStr(targetTitle);
-    const nArtist = normalizeStr(targetArtist);
-    if (!nTitle) return null;
+// ─────────────────────────────────────────────
+//  MULTI-STAGE MUSIC RESOLUTION ENGINE
+//  Apple Music / Spotify → YouTube
+//  search → dedupe → score → rank → download retry
+// ─────────────────────────────────────────────
 
-    let best = null;
-    let bestScore = 0.5;
+const MUSIC_SEARCH_FIRST = 12;       // candidates pulled by the first query
+const MUSIC_SEARCH_NEXT = 10;        // candidates pulled by every follow-up query
+const MUSIC_PRIMARY_SEARCHES = 4;    // stop searching early once confident
+const MUSIC_MAX_SEARCHES = 6;        // hard cap of queries per track
+const MUSIC_MAX_POOL = 60;           // hard cap of deduped candidates per track
+const MUSIC_STRONG_SCORE = 0.70;     // confident → no extra searching
+const MUSIC_ACCEPT_SCORE = 0.50;     // candidate is worth downloading
+const MUSIC_LAST_RESORT_SCORE = 0.36;// only after every search is exhausted
+const MUSIC_PRIMARY_DOWNLOADS = 5;   // candidates tried before broadening the search
+const MUSIC_MAX_DOWNLOADS = 8;       // total download attempts per track
+const MUSIC_MAX_SEARCH_FAILURES = 3; // give up searching after this many broken queries
 
-    for (const c of candidates) {
-        const cTitleRaw = c.title || '';
-        const cTitle = normalizeStr(cTitleRaw);
-        const cArtist = normalizeStr(c.uploader || c.channel || '');
+const clamp01 = (n) => (n < 0 ? 0 : n > 1 ? 1 : n);
+const round2 = (n) => Math.round(n * 100) / 100;
+const lightWs = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const resolveError = (msg, stats) => { const e = new Error(msg); e.stats = stats; return e; };
 
-        const titleScore = levSim(nTitle, cTitle) * 0.6 + tokenSim(nTitle, cTitle) * 0.4;
-        let artistScore = 0.5;
-        if (nArtist && cArtist) artistScore = levSim(nArtist, cArtist) * 0.6 + tokenSim(nArtist, cArtist) * 0.4;
+// presentation noise only — version words are never deleted
+const MUSIC_NOISE_PHRASES = [
+    /\bofficial\s+(music\s+)?video\b/g,
+    /\bofficial\s+audio\b/g,
+    /\blyric\s+video\b/g,
+    /\bmusic\s+video\b/g,
+    /\bm\/v\b/g,
+    /\bvisuali[sz]er\b/g,
+    /\b(full\s+hd|hd|4k|1080p?|60fps|hq)\b/g,
+    /\blyrics?\b/g,
+    /\bofficial\b/g
+];
 
-        let score = titleScore * 0.6 + artistScore * 0.2;
+const stripMusicNoise = (t) => {
+    let out = t;
+    for (const re of MUSIC_NOISE_PHRASES) out = out.replace(re, ' ');
+    // only strip a bare "audio"/"video" when it is not the first word of the title
+    return out.replace(/\b(audio|video)\b/g, (m, _g, off) => (off === 0 ? m : ' '));
+};
 
-        if (targetDuration && typeof c.duration === 'number' && c.duration > 0) {
-            const diff = Math.abs(c.duration - targetDuration);
-            const pct = diff / targetDuration;
-            if (pct <= 0.04) score += 0.15;
-            else if (pct <= 0.08) score += 0.1;
-            else if (pct <= 0.12) score += 0.05;
-            else if (pct <= 0.15) score += 0;
-            else if (pct <= 0.25) score -= 0.15;
-            else score -= 0.3;
-        }
+// version / arrangement markers we track instead of deleting
+const MUSIC_VERSION_RE = {
+    remaster: /\bremaster(s|ed|ing)?\b/,
+    remix: /\bremix(ed|es)?\b/,
+    live: /\blive\b|\bin concert\b/,
+    acoustic: /\bacoustic\b/,
+    instrumental: /\binstrumental\b/,
+    radioEdit: /\bradio\s+(edit|version)\b/,
+    extended: /\bextended\b|\bclub mix\b/,
+    deluxe: /\bdeluxe\b/,
+    originalMix: /\b(original (mix|version)|album version|single version)\b/,
+    edit: /\b(single edit|radio edit|edit)\b/,
+    explicit: /\bexplicit\b/,
+    clean: /\bclean\b/,
+    spedUp: /\b(sped up|speed up|speeded up)\b/,
+    slowed: /\b(slowed|reverb)\b/,
+    nightcore: /\bnightcore\b/,
+    demo: /\bdemo\b/,
+    unplugged: /\bunplugged\b/,
+    cover: /\bcover(s|ed|ing)?\b/
+};
+// these only count inside ( ) [ ] or a " - " chunk — avoids flagging "Live Forever"
+const MUSIC_SEGMENT_KEYS = ['live', 'acoustic', 'instrumental', 'cover', 'clean'];
+const MUSIC_VERSION_PHRASES = {
+    live: /\b(live at|live in|live from|live version|live performance|live session|in concert)\b/,
+    acoustic: /\bacoustic (version|cover|session|guitar)\b/,
+    instrumental: /\binstrumental (version|cover)\b/,
+    cover: /\bcover (by|of|version)\b|\bcovered by\b|\bcover\s*$/,
+    clean: /\bclean (version|edit)\b/
+};
+const MUSIC_VERSION_WORDS = {
+    remaster: 'remastered', remix: 'remix', live: 'live', acoustic: 'acoustic',
+    instrumental: 'instrumental', radioEdit: 'radio edit', extended: 'extended',
+    spedUp: 'sped up', slowed: 'slowed', nightcore: 'nightcore', demo: 'demo', unplugged: 'unplugged'
+};
+const MUSIC_QUERY_VERSION_KEYS = ['remaster', 'remix', 'live', 'acoustic', 'instrumental', 'radioEdit', 'extended', 'spedUp', 'slowed', 'nightcore'];
+const MUSIC_MATCH_VERSION_KEYS = MUSIC_QUERY_VERSION_KEYS.concat(['demo', 'unplugged']);
 
-        const lowerTitle = cTitleRaw.toLowerCase();
+// chunk words that carry no meaning on their own (version or presentation noise)
+const MUSIC_NOISE_CHUNK_WORDS = new Set([
+    'remaster', 'remastered', 'remastering', 'remix', 'remixed', 'remixes', 'live', 'acoustic',
+    'instrumental', 'radio', 'edit', 'version', 'extended', 'club', 'mix', 'deluxe', 'edition',
+    'original', 'album', 'single', 'explicit', 'clean', 'sped', 'speed', 'speeded', 'up', 'slowed',
+    'reverb', 'nightcore', 'demo', 'unplugged', 'feat', 'ft', 'featuring', 'and', 'the', 'official',
+    'audio', 'video', 'lyrics', 'lyric', 'hd', '4k', 'topic', 'music', 'visualizer', 'visualiser',
+    'bonus', 'track', 'mono', 'stereo', 'explicit', 'deluxe', 'edition', 'version', 'from', 'by'
+]);
 
-        if (/\b(official\s+(audio|music|video|lyric))\b/i.test(lowerTitle)) score += 0.12;
-        else if (/\b(official)\b/i.test(lowerTitle)) score += 0.05;
-        if (/\b(lyrics?|lyric\s+video)\b/i.test(lowerTitle)) score += 0.1;
-        if (/\b(audio|music\s+video)\b/i.test(lowerTitle)) score += 0.05;
-
-        const negativePatterns = [
-            /\b(remix|cover|instrumental|karaoke|live|acoustic|8d|slowed|reverb|mashup|extended|sped\s*up|speed\s*up|nightcore|bass\s*boosted)\b/i,
-            /\b(interview|movie\s+scene|reaction|dj\s+mix|compilation|megamix|radio\s+edit|clean\s+version)\b/i,
-            /\b(tutorial|how\s+to|lesson|guitar|piano|drum|bass)\b/i,
-        ];
-        for (const pat of negativePatterns) {
-            if (pat.test(lowerTitle)) { score -= 0.25; break; }
-        }
-
-        if (/\b(vevo|official\s+artist|topic)\b/i.test(cArtist)) score += 0.05;
-
-        if (score > bestScore) { bestScore = score; best = c; }
+const splitTitleSegments = (raw) => {
+    const s = String(raw || '');
+    const paren = [];
+    const re = /\(([^()]*)\)|\[([^[\]]*)\]/g;
+    let m;
+    while ((m = re.exec(s))) {
+        const inner = String(m[1] != null ? m[1] : (m[2] || '')).trim();
+        if (inner) paren.push(inner);
     }
-    return best || null;
+    const dash = s.split(/\s+[-–—]\s+/).map(x => lightWs(x)).filter(Boolean);
+    return { paren, dash };
+};
+
+const segMentionsKey = (segLower, re) => {
+    const m = segLower.match(re);
+    if (!m) return false;
+    const idx = segLower.indexOf(m[0]);
+    const end = idx + m[0].length;
+    const before = segLower.slice(0, idx).trim();
+    const after = segLower.slice(end).trim();
+    return before === '' || after === '' || /^\d{1,4}$/.test(before) || /^\d{1,4}$/.test(after);
+};
+
+// collect version flags from a raw title — parentheses/brackets are read, not thrown away
+const extractVersionFlags = (raw) => {
+    const s = String(raw || '');
+    const low = s.toLowerCase();
+    const seg = splitTitleSegments(s);
+    const dash = seg.dash.length > 1 ? seg.dash : [];
+    const flags = {};
+    for (const key of Object.keys(MUSIC_VERSION_RE)) {
+        const re = MUSIC_VERSION_RE[key];
+        if (MUSIC_SEGMENT_KEYS.includes(key)) {
+            let hit = seg.paren.some(p => re.test(String(p).toLowerCase()));
+            if (!hit) hit = dash.some(d => segMentionsKey(String(d).toLowerCase(), re));
+            if (!hit && MUSIC_VERSION_PHRASES[key]) hit = MUSIC_VERSION_PHRASES[key].test(low);
+            flags[key] = hit;
+        } else {
+            flags[key] = re.test(low);
+        }
+    }
+    return flags;
+};
+
+const segMentionsAnyVersion = (normChunk) => {
+    for (const key of Object.keys(MUSIC_VERSION_RE)) {
+        if (segMentionsKey(normChunk, MUSIC_VERSION_RE[key])) return true;
+    }
+    return false;
+};
+
+const isNoiseChunk = (normChunk) => {
+    const words = normChunk.split(' ').filter(Boolean);
+    if (!words.length) return true;
+    if (words.length > 6) return false;
+    return words.every(w => MUSIC_NOISE_CHUNK_WORDS.has(w) || /^\d{2,4}$/.test(w));
+};
+
+// presentation-noise-stripped, lowercase, version words preserved
+const coreText = (raw, artists) => {
+    let s = String(raw || '');
+    if (!s.trim()) return '';
+    // parenthetical/bracket content is captured as version flags, then left out of the core
+    s = s.replace(/\([^()]*\)/g, ' ').replace(/\[[^[\]]*\]/g, ' ');
+    const chunks = s.split(/\s+[-–—]\s+/).map(x => lightWs(x)).filter(Boolean);
+    if (chunks.length > 1) {
+        const kept = chunks.filter((ch, i) => {
+            const n = normalizeStr(ch);
+            if (!n) return false;
+            if (isNoiseChunk(n)) return false;
+            if (artists && artists.length && artists.some(a => n === a || (a.length >= 4 && n.includes(a)) || (n.length >= 4 && a.includes(n)))) return false;
+            if (i > 0 && segMentionsAnyVersion(n)) return false;
+            return true;
+        });
+        s = (kept.length ? kept : chunks).join(' ');
+    }
+    return lightWs(normalizeStr(s).replace(/\s*\bfeat\b.*$/, ''));
+};
+
+const splitArtists = (s) => {
+    const raw = String(s || '').trim();
+    if (!raw) return [];
+    const parts = raw.split(/\s+(?:feat\.?|ft\.?|featuring|vs\.?|x)\s+|\s*[,;&]\s*/i);
+    const out = [];
+    for (const p of parts) {
+        const n = normalizeStr(p);
+        if (n && !out.includes(n)) out.push(n);
+        if (out.length >= 4) break;
+    }
+    if (!out.length) {
+        const n = normalizeStr(raw);
+        if (n) out.push(n);
+    }
+    return out;
+};
+
+// ── source metadata normalization ─────────────
+const analyzeTrackMeta = (track) => {
+    const rawTitle = String(track?.title || '').trim();
+    const rawArtist = String(track?.artist || '').trim();
+    const artists = splitArtists(rawArtist);
+    const versions = extractVersionFlags(rawTitle);
+    const core = coreText(rawTitle, artists) || normalizeStr(rawTitle);
+    const versionWords = MUSIC_QUERY_VERSION_KEYS.filter(k => versions[k])
+        .map(k => MUSIC_VERSION_WORDS[k]).filter(Boolean);
+    return {
+        rawTitle,
+        rawArtist,
+        artists,
+        versions,
+        core,
+        versionWords,
+        queryTitle: lightWs(core || normalizeStr(rawTitle) || rawTitle.toLowerCase()),
+        duration: typeof track?.duration === 'number' && track.duration > 0 ? Math.round(track.duration) : null
+    };
+};
+
+// ── search query generation ───────────────────
+const generateYouTubeQueries = (target) => {
+    const title = target.queryTitle;
+    const artist = target.artists.find(a => a.length >= 3) || '';
+    const out = [];
+    const push = (q) => {
+        q = lightWs(q);
+        if (q && !out.some(x => x.toLowerCase() === q.toLowerCase())) out.push(q);
+    };
+    if (artist && title) {
+        push(`${artist} ${title}`);
+        push(`${title} ${artist}`);
+        push(`${artist} ${title} official audio`);
+        push(`${title} ${artist} audio`);
+        if (target.versionWords.length) push(`${artist} ${title} ${target.versionWords.join(' ')}`);
+        else push(`${title} ${artist} official`);
+        push(title);
+    } else {
+        push(title);
+        push(`${title} official audio`);
+        push(`${title} audio`);
+        push(`${title} music`);
+        const rawQ = lightWs(String(target.rawTitle || '').toLowerCase());
+        if (rawQ && rawQ !== title) push(rawQ);
+        push(title);
+    }
+    return out.slice(0, MUSIC_MAX_SEARCHES);
+};
+
+// ── candidate pool (dedupe by video id) ───────
+const musicCandidateRichness = (c) =>
+    (c.duration ? 2 : 0) + (c.uploader || c.channel ? 1 : 0) + (c.description ? 1 : 0) +
+    (c.view_count ? 1 : 0) + (c.webpage_url ? 1 : 0) + (c.upload_date ? 1 : 0);
+
+const mergeMusicCandidates = (pool, list) => {
+    for (const c of list || []) {
+        if (!c || !c.id) continue;
+        const prev = pool.get(c.id);
+        if (!prev) {
+            if (pool.size < MUSIC_MAX_POOL) pool.set(c.id, c);
+        } else if (musicCandidateRichness(c) > musicCandidateRichness(prev)) {
+            pool.set(c.id, c);
+        }
+    }
+};
+
+// ── candidate scoring ─────────────────────────
+const MUSIC_NEG_RE = {
+    karaoke: /\bkaraoke\b/,
+    mashup: /\b(mashup|megamix|dj mix|mixtape|medley|compilation|playlist|full album|album mix|non[- ]?stop|1 hour|one hour|10 hours)\b/,
+    reaction: /\b(reactions?|reacts?|reacting)\b/,
+    interview: /\b(interview|q&a|press conference|talk show)\b/,
+    tutorial: /\b(tutorial|how to|lesson|walkthrough|playthrough|teach)\b/,
+    scene: /\b(movie scene|film scene|scene from|official trailer|behind the scenes|soundtrack)\b/,
+    nonMusic: /\b(audiobook|podcast|stand-?up comedy|lecture|speech|book summary|guided meditation)\b/,
+    boosted: /\b(8d|bass boosted|bassboosted|chipmunk)\b/
+};
+
+const scoreYouTubeCandidate = (c, target) => {
+    const rawTitle = String(c.title || '');
+    const uploaderRaw = String(c.uploader || c.channel || '');
+    const cDur = typeof c.duration === 'number' && c.duration > 0 ? c.duration : null;
+    let reject = '';
+
+    // ── TITLE ────────────────────────────────
+    const cCore = coreText(rawTitle, target.artists);
+    let titleScore = 0;
+    if (target.core) {
+        if (cCore === target.core) titleScore = 1;
+        else if (cCore.includes(target.core) && cCore.length <= target.core.length * 1.7) titleScore = 0.95;
+        else if (target.core.includes(cCore) && cCore.length >= 3 && cCore.length >= target.core.length * 0.3) {
+            titleScore = Math.min(0.9, 0.55 + 0.35 * (cCore.length / target.core.length));
+        } else {
+            titleScore = clamp01(levSim(target.core, cCore) * 0.5 + tokenSim(target.core, cCore) * 0.5);
+            const tTok = target.core.split(' ').filter(Boolean);
+            const cTok = new Set(cCore.split(' ').filter(Boolean));
+            if (tTok.length >= 2 && tTok.every(t => cTok.has(t)) && titleScore < 0.65) {
+                const extra = cTok.size - tTok.length;
+                titleScore = Math.max(titleScore, extra <= 4 ? 0.85 : 0.65);
+            }
+        }
+    }
+    const parts = { title: round2(titleScore) };
+
+    // ── ARTIST ───────────────────────────────
+    const cNormTitle = normalizeStr(rawTitle);
+    const upNorm = normalizeStr(uploaderRaw);
+    const upCore = lightWs(upNorm.replace(/\b(vevo|topic|official|music|records|label|entertainment|llc|gmbh|channel)\b/g, ' '));
+    let artistScore = 0;
+    let uploaderIsArtist = false;
+    if (target.artists.length) {
+        let best = 0;
+        for (const a of target.artists) {
+            let s = 0;
+            if (upCore) {
+                if (upCore === a || (upCore.length >= 4 && upCore.includes(a)) || (a.length >= 4 && a.includes(upCore))) s = 1;
+                else s = Math.max(levSim(a, upCore), tokenSim(a, upCore)) * 0.9;
+                if (s >= 0.9) uploaderIsArtist = true;
+            }
+            if (cNormTitle.includes(a) && a.length >= 4) s = Math.max(s, 0.95);
+            else {
+                const aTok = a.split(' ').filter(Boolean);
+                const cTok = new Set(cNormTitle.split(' ').filter(Boolean));
+                if (aTok.length >= 1 && aTok.every(t => cTok.has(t))) s = Math.max(s, a.length >= 4 ? 0.9 : 0.7);
+            }
+            if (s > best) best = s;
+        }
+        artistScore = clamp01(best);
+    }
+    parts.artist = round2(artistScore);
+
+    // ── DURATION ─────────────────────────────
+    let durationBonus = 0;
+    if (target.duration && cDur) {
+        const diff = Math.abs(cDur - target.duration);
+        if (diff <= 5) durationBonus = 0.14;
+        else if (diff <= 10) durationBonus = 0.11;
+        else if (diff <= 20) durationBonus = 0.06;
+        else if (diff <= 45) durationBonus = 0;
+        else if (diff <= 90) durationBonus = -0.06;
+        else durationBonus = -0.15;
+    }
+    parts.duration = round2(durationBonus);
+
+    // ── QUALITY / TYPE ───────────────────────
+    const low = rawTitle.toLowerCase();
+    const upLow = uploaderRaw.toLowerCase();
+    let quality = 0;
+    if (/\bofficial\s+audio\b/.test(low)) quality += 0.08;
+    if (/\bofficial\s+(music\s+)?video\b/.test(low)) quality += 0.09;
+    else if (/\bofficial\b/.test(low)) quality += 0.04;
+    if (/\btopic\b/.test(upLow)) quality += 0.07;
+    else if (/\bvevo\b/.test(upLow)) quality += 0.05;
+    if (/\b(lyrics?|lyric video)\b/.test(low)) quality += 0.04;
+    else if (/\b(audio|music)\b/.test(low)) quality += 0.02;
+    if (artistScore >= 0.9 && /\b(official|vevo|topic)\b/.test(upLow)) quality += 0.03;
+    if (uploaderIsArtist) quality += 0.04;
+    quality = Math.min(quality, 0.12);
+    parts.quality = round2(quality);
+
+    // ── SOURCE VERSION AWARENESS ─────────────
+    const srcFlags = target.versions;
+    const cFlags = extractVersionFlags(rawTitle);
+    let version = 0;
+    for (const k of MUSIC_MATCH_VERSION_KEYS) {
+        if (srcFlags[k]) {
+            if (cFlags[k]) version += 0.07;
+            else version -= 0.05;
+        }
+    }
+    if (srcFlags.cover && cFlags.cover) version += 0.08;
+    const anySrcVersion = MUSIC_MATCH_VERSION_KEYS.some(k => srcFlags[k]) || srcFlags.cover;
+    if (!anySrcVersion && !cFlags.cover) version += 0.02;
+    version = Math.max(-0.12, Math.min(0.16, version));
+    parts.version = round2(version);
+
+    // ── NEGATIVES (ranking penalties, not instant rejection) ──
+    let penalty = 0;
+    if (cFlags.cover && !srcFlags.cover) penalty -= 0.3;
+    if (MUSIC_NEG_RE.karaoke.test(low) && !srcFlags.karaoke) penalty -= 0.4;
+    if (cFlags.instrumental && !srcFlags.instrumental) penalty -= 0.3;
+    if (cFlags.remix && !srcFlags.remix) penalty -= 0.2;
+    if (cFlags.live && !srcFlags.live) penalty -= 0.25;
+    if (cFlags.acoustic && !srcFlags.acoustic) penalty -= 0.15;
+    if (cFlags.spedUp && !srcFlags.spedUp) penalty -= 0.3;
+    if (cFlags.slowed && !srcFlags.slowed) penalty -= 0.3;
+    if (cFlags.nightcore && !srcFlags.nightcore) penalty -= 0.3;
+    if (cFlags.demo && !srcFlags.demo) penalty -= 0.12;
+    if (cFlags.extended && !srcFlags.extended) penalty -= 0.08;
+    if (cFlags.radioEdit && !srcFlags.radioEdit) penalty -= 0.06;
+    if (MUSIC_NEG_RE.mashup.test(low)) penalty -= 0.35;
+    if (MUSIC_NEG_RE.reaction.test(low)) penalty -= 0.6;
+    if (MUSIC_NEG_RE.interview.test(low)) penalty -= 0.6;
+    if (MUSIC_NEG_RE.tutorial.test(low)) penalty -= 0.5;
+    if (MUSIC_NEG_RE.scene.test(low)) penalty -= 0.35;
+    if (MUSIC_NEG_RE.nonMusic.test(low)) penalty -= 0.6;
+    if (MUSIC_NEG_RE.boosted.test(low)) penalty -= 0.25;
+    parts.penalty = round2(penalty);
+
+    let score = clamp01(titleScore * 0.55 + artistScore * 0.25 + durationBonus + quality + version + penalty);
+
+    // ── HARD REJECTION (obvious mismatches only) ──
+    if (target.core && titleScore < 0.25) reject = 'unrelated title';
+    else if (target.core && titleScore < 0.5 && artistScore < 0.15) reject = 'title and artist mismatch';
+    else if ((MUSIC_NEG_RE.reaction.test(low) || MUSIC_NEG_RE.tutorial.test(low) || MUSIC_NEG_RE.interview.test(low) || MUSIC_NEG_RE.nonMusic.test(low)) && titleScore < 0.75) reject = 'non-music content';
+    else if (target.duration && cDur) {
+        const diff = Math.abs(cDur - target.duration);
+        if (cDur < 25 && target.duration > 70) reject = 'duration too short';
+        else if (diff > Math.max(75, target.duration * 0.6) && titleScore < 0.6 && artistScore < 0.6) reject = 'extreme duration mismatch';
+    }
+
+    return {
+        item: c,
+        score: round2(score),
+        titleScore: round2(titleScore),
+        artistScore: round2(artistScore),
+        parts,
+        reject,
+        accepted: !reject && score >= MUSIC_ACCEPT_SCORE && titleScore >= 0.45
+    };
+};
+
+const rankYouTubeCandidates = (candidates, target) => {
+    const out = [];
+    for (const c of candidates || []) {
+        if (!c || !c.id) continue;
+        out.push(scoreYouTubeCandidate(c, target));
+    }
+    out.sort((a, b) => (b.score - a.score) || (b.titleScore - a.titleScore));
+    return out;
+};
+
+const logMusicMatch = (target, query, ranked, poolSize) => {
+    const label = `${target.rawArtist ? target.rawArtist + ' - ' : ''}${target.rawTitle}`;
+    const top = ranked.slice(0, 3);
+    console.log(
+        `[MUSIC MATCH]\n` +
+        `Target: ${label}\n` +
+        `Query: ${query || '(none)'}\n` +
+        `Candidates: ${poolSize}\n` +
+        `Top:\n` +
+        (top.length
+            ? top.map((r, i) => `  ${i + 1}. ${String(r.item.title || '').slice(0, 70)} | score=${r.score.toFixed(2)}`).join('\n')
+            : '  (none)')
+    );
+};
+
+const logMusicMatchFailed = (target, stats, reason) => {
+    const label = `${target.rawArtist ? target.rawArtist + ' - ' : ''}${target.rawTitle}`;
+    console.log(
+        `[MUSIC MATCH FAILED]\n` +
+        `${label}\n` +
+        `Queries attempted: ${stats.queries}\n` +
+        `Candidates evaluated: ${stats.candidates}\n` +
+        `Download attempts: ${stats.downloads}\n` +
+        `Reason: ${reason}`
+    );
+};
+
+// ── post-download verification ────────────────
+const probeAudioDuration = (file) => {
+    try {
+        const r = spawnSync(FFMPEG_PATH, ['-i', file], { timeout: 20000, encoding: 'utf-8' });
+        const text = `${r.stderr || ''}\n${r.stdout || ''}`;
+        const m = text.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        if (!m) return null;
+        return parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + Math.round(parseFloat(m[3]));
+    } catch { return null; }
+};
+
+const verifyMusicDownload = (res, targetDuration) => {
+    if (!res || !res.filePath) return 'no downloaded file';
+    if (!fs.existsSync(res.filePath)) return 'downloaded file missing';
+    let size = 0;
+    try { size = fs.statSync(res.filePath).size; } catch { return 'cannot read downloaded file'; }
+    if (size <= 0) return 'downloaded file is empty';
+    if (size > MUSIC_MAX_FILE) return 'file exceeds 50MB WhatsApp limit';
+    if (targetDuration && targetDuration >= 30) {
+        const actual = probeAudioDuration(res.filePath);
+        if (actual && actual >= 5) {
+            const diff = Math.abs(actual - targetDuration);
+            if (diff > 75 && diff > targetDuration * 0.4) return `duration mismatch (${actual}s vs expected ${targetDuration}s)`;
+        }
+    }
+    return null;
+};
+
+// per-candidate output paths so a failed attempt never poisons the next one
+const musicCandidateOut = (outPathNoExt, attempt) => {
+    const { dir, base } = splitDirFile(outPathNoExt);
+    if (attempt <= 1) return outPathNoExt;
+    const sub = `${dir}/_cand${attempt}`;
+    try { fs.mkdirSync(sub, { recursive: true }); } catch { }
+    return `${sub}/${base}`;
+};
+
+const cleanupMusicCandidate = (outPathNoExt, attempt) => {
+    const { dir, base } = splitDirFile(outPathNoExt);
+    try {
+        if (attempt <= 1) {
+            if (fs.existsSync(dir)) {
+                for (const f of fs.readdirSync(dir)) {
+                    if (f.startsWith(base + '.')) fs.unlinkSync(`${dir}/${f}`);
+                }
+            }
+        } else {
+            const sub = `${dir}/_cand${attempt}`;
+            if (fs.existsSync(sub)) fs.rmSync(sub, { recursive: true, force: true });
+        }
+    } catch { }
+};
+
+// ── the resolver ──────────────────────────────
+// opts.download / opts.search exist for testing only, defaults keep production behaviour
+const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
+    const download = typeof opts.download === 'function' ? opts.download : downloadYouTubeAudio;
+    const search = typeof opts.search === 'function' ? opts.search : searchYouTube;
+    const target = analyzeTrackMeta(track);
+    const stats = {
+        queries: 0, searchFailures: 0, candidates: 0, downloads: 0,
+        searchFallbacks: 0, downloadFallbacks: 0
+    };
+    const queries = generateYouTubeQueries(target);
+    if (!target.core || !queries.length) throw resolveError('track has no usable title', stats);
+
+    const pool = new Map();
+    const tried = new Set();
+    let qi = 0;
+    let ranked = [];
+    let lastQuery = '';
+
+    const runSearch = async (count) => {
+        if (!canSearch()) return false;
+        const q = queries[qi++];
+        lastQuery = q;
+        stats.queries++;
+        if (stats.queries > 1) stats.searchFallbacks++;
+        try {
+            const results = await search(q, count);
+            mergeMusicCandidates(pool, results || []);
+        } catch (e) {
+            stats.searchFailures++;
+            console.warn(`[MUSIC SEARCH] query failed: "${q}" — ${e.message || e}`);
+        }
+        return true;
+    };
+    const canSearch = () =>
+        qi < queries.length && pool.size < MUSIC_MAX_POOL && stats.searchFailures < MUSIC_MAX_SEARCH_FAILURES;
+    const rerank = () => {
+        ranked = rankYouTubeCandidates([...pool.values()], target);
+        stats.candidates = pool.size;
+        return ranked;
+    };
+    const topScore = () => (ranked.length ? ranked[0].score : 0);
+    const acceptedList = () => ranked.filter(r => r.accepted);
+
+    // stage 1 — adaptive primary search
+    await runSearch(MUSIC_SEARCH_FIRST);
+    rerank();
+    logMusicMatch(target, lastQuery, ranked, pool.size);
+    while (qi < Math.min(MUSIC_PRIMARY_SEARCHES, queries.length) && topScore() < MUSIC_STRONG_SCORE && canSearch()) {
+        await runSearch(MUSIC_SEARCH_NEXT);
+        rerank();
+    }
+
+    // stage 2 — broaden while nothing is good enough
+    let candidates = acceptedList();
+    while (!candidates.length && canSearch()) {
+        console.log(`[MUSIC SEARCH FALLBACK] initial search confidence insufficient (top=${topScore().toFixed(2)})\n  Trying query: ${queries[qi]}`);
+        await runSearch(MUSIC_SEARCH_NEXT);
+        rerank();
+        logMusicMatch(target, lastQuery, ranked, pool.size);
+        candidates = acceptedList();
+    }
+
+    // stage 3 — last resort: only candidates whose title really matches
+    if (!candidates.length) {
+        candidates = ranked.filter(r => !r.reject && r.titleScore >= 0.6 && r.score >= MUSIC_LAST_RESORT_SCORE);
+        if (candidates.length) console.log(`[MUSIC MATCH] low-confidence fallback engaged (top=${candidates[0].score.toFixed(2)})`);
+    }
+
+    if (!candidates.length) {
+        const reason = !pool.size ? (stats.searchFailures > 0 ? 'YouTube search failed' : 'no YouTube results found')
+            : 'no suitable YouTube match found';
+        logMusicMatchFailed(target, stats, reason);
+        throw resolveError(reason, stats);
+    }
+
+    // stage 4 — download the ranked candidates in order
+    let attempts = 0;
+    let trackWideFailure = false;
+    const attemptList = async (list) => {
+        for (const cand of list) {
+            if (attempts >= MUSIC_MAX_DOWNLOADS) return null;
+            if (tried.has(cand.item.id)) continue;
+            attempts++;
+            stats.downloads++;
+            tried.add(cand.item.id);
+            const out = musicCandidateOut(outPathNoExt, attempts);
+            const url = `https://www.youtube.com/watch?v=${cand.item.id}`;
+            try {
+                const r = await download(url, out);
+                const vErr = verifyMusicDownload(r, target.duration);
+                if (vErr) throw new Error(`verification failed: ${vErr}`);
+                r.candidate = cand.item;
+                r.score = cand.score;
+                r.stats = stats;
+                return r;
+            } catch (e) {
+                cleanupMusicCandidate(outPathNoExt, attempts);
+                stats.downloadFallbacks++;
+                trackWideFailure = /50mb|exceeds/i.test(String(e.message || ''));
+                console.log(`[MUSIC DOWNLOAD FALLBACK] Candidate ${attempts} failed: ${e.message}\n  ${trackWideFailure ? 'stop — limit belongs to the track itself' : `Trying candidate ${attempts + 1}...`}`);
+                if (trackWideFailure) return null;
+            }
+        }
+        return null;
+    };
+
+    let result = await attemptList(candidates.slice(0, MUSIC_PRIMARY_DOWNLOADS));
+
+    // stage 5 — every download candidate failed → search again, try fresh ones
+    while (!result && !trackWideFailure && attempts < MUSIC_MAX_DOWNLOADS && canSearch()) {
+        console.log(`[MUSIC SEARCH FALLBACK] download candidates exhausted\n  Trying query: ${queries[qi]}`);
+        await runSearch(MUSIC_SEARCH_NEXT);
+        rerank();
+        const base = acceptedList().length ? acceptedList() : ranked;
+        const fresh = base.filter(r => !tried.has(r.item.id));
+        result = await attemptList(fresh);
+    }
+
+    if (!result) {
+        const reason = attempts ? `download failed for all ${attempts} candidate(s)` : 'no downloadable candidate';
+        logMusicMatchFailed(target, stats, reason);
+        throw resolveError(reason, stats);
+    }
+    return result;
 };
 
 const downloadYouTubeAudio = async (url, outPathNoExt) => {
@@ -998,15 +1572,20 @@ const getSpotifyMeta = async (url, det, kind) => {
     return { name, tracks };
 };
 
-const normalizeStr = (s) => (s || '')
-    .toLowerCase()
-    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"')
-    .replace(/\([^)]*\)/g, ' ')
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\b(official|lyrics?|video|audio|hd|4k|explicit)\b/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+const normalizeStr = (s) => {
+    let t = String(s || '')
+        .toLowerCase()
+        .replace(/[‘’ʼ´`]/g, "'")
+        .replace(/[“”«»]/g, '"')
+        .replace(/[‐-―−]/g, ' ')
+        .replace(/\u00A0/g, ' ')
+        .replace(/(\p{L})'(?=\p{L})/gu, '$1')
+        .replace(/\b(feat\.?|ft\.?|featuring)\b/g, ' feat ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    t = stripMusicNoise(t);
+    return lightWs(t.replace(/[^\p{L}\p{N}]+/gu, ' '));
+};
 
 const levSim = (a, b) => {
     if (!a || !b) return 0;
@@ -3673,18 +4252,15 @@ class Session {
                 const platformLabel = det.platform === 'apple' ? 'Apple Music' : 'Spotify';
                 await send(`╔═〔 Catastrophe 〕═╗\n┣━〔 🔍 ꜱᴇᴀʀᴄʜɪɴɢ 〕━\n┃ 🎵 ${meta.title.slice(0, 60)}\n┃ 🎤 ${(meta.artist || '—').slice(0, 60)}\n┃ 📻 ${platformLabel} → YouTube\n┃\n╚═〔 ꜱᴜᴘᴇʀꜰᴀꜱᴛ 4x4 ᴠ3 〕═╝`);
 
-                let ytCandidates;
-                try { ytCandidates = await searchYouTube(`${meta.title} ${meta.artist}`, 8); }
-                catch (e) { await fail(`${g('YouTube search failed')}: ${String(e.message || e).slice(0, 80)}`); return; }
-                if (!ytCandidates.length) { await fail(g('no YouTube results found')); return; }
-
-                const best = pickBestYouTubeMatch(ytCandidates, meta.title, meta.artist, meta.duration);
-                if (!best) { await fail(g('no suitable YouTube match found')); return; }
-                const ytUrl = `https://www.youtube.com/watch?v=${best.id}`;
-
                 jobDir = newMusicJobDir();
                 try {
-                    const { filePath, ext, size } = await downloadYouTubeAudio(ytUrl, jobDir + '/tracks/' + sanitizeFile(meta.title).slice(0, 50));
+                    let resolved;
+                    try {
+                        resolved = await resolveMusicTrack(meta, jobDir + '/tracks/' + sanitizeFile(meta.title).slice(0, 50));
+                    } catch (e) { await fail(String(e.message || e).slice(0, 120)); return; }
+
+                    const { filePath, ext, size } = resolved;
+                    const matched = resolved.candidate || { title: '' };
                     const buf = fs.readFileSync(filePath);
                     await this.socket.sendMessage(chat, {
                         audio: buf,
@@ -3693,7 +4269,7 @@ class Session {
                         caption:
                             `🎵 *${meta.title.slice(0, 60)}*\n` +
                             `🎤 ${(meta.artist || '—').slice(0, 60)}\n` +
-                            `📻 ${platformLabel} → YouTube (${best.title.slice(0, 50)})`
+                            `📻 ${platformLabel} → YouTube (${String(matched.title || '').slice(0, 50)})`
                     });
                     await send(`✅ *${meta.title.slice(0, 50)}*\n📦 ${fmtSize(size)}\n📻 ${platformLabel} → YouTube • ${g('best audio')}`);
                 } finally { cleanupMusicJob(jobDir); }
@@ -3716,25 +4292,32 @@ class Session {
             jobDir = newMusicJobDir();
             try {
                 const ok = [], failed = [];
+                let searchFallbackCount = 0, candidateFallbackCount = 0;
                 for (let i = 0; i < meta.tracks.length; i++) {
                     const t = meta.tracks[i];
                     let failReason = '';
                     try {
-                        const ytCandidates = await searchYouTube(`${t.title} ${t.artist}`, 8);
-                        if (!ytCandidates.length) throw new Error('no YouTube results found');
-                        const best = pickBestYouTubeMatch(ytCandidates, t.title, t.artist, t.duration);
-                        if (!best) throw new Error('no suitable YouTube match (all candidates rejected)');
-                        const ytUrl = `https://www.youtube.com/watch?v=${best.id}`;
                         const fn = String(t.trackNumber || i + 1).padStart(2, '0') + ' - ' + sanitizeFile(t.title).slice(0, 55);
-                        const r = await downloadYouTubeAudio(ytUrl, jobDir + '/tracks/' + fn);
+                        const r = await resolveMusicTrack(t, jobDir + '/tracks/' + fn);
+                        if (r.stats) {
+                            if (r.stats.searchFallbacks > 0) searchFallbackCount++;
+                            if (r.stats.downloadFallbacks > 0) candidateFallbackCount++;
+                        }
                         ok.push({ name: fn + r.ext, path: r.filePath });
                     } catch (e) {
                         failReason = e.message || 'unknown error';
+                        const st = e.stats;
+                        if (st) {
+                            if (st.searchFallbacks > 0) searchFallbackCount++;
+                            if (st.downloadFallbacks > 0) candidateFallbackCount++;
+                        }
                         failed.push({ title: t.title, artist: t.artist, trackNumber: t.trackNumber || i + 1, reason: failReason });
-                        console.warn(`[MUSIC] track ${t.trackNumber || i + 1} failed:`, failReason);
+                        console.warn(`[MUSIC] track ${t.trackNumber || i + 1} failed:`, failReason,
+                            st ? `(queries=${st.queries} candidates=${st.candidates} downloads=${st.downloads})` : '');
                     }
                     if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length}`);
                 }
+                console.log(`[MUSIC STATS] total=${meta.tracks.length} success=${ok.length} failed=${failed.length} search_fallback=${searchFallbackCount} candidate_fallback=${candidateFallbackCount}`);
 
                 if (!ok.length) {
                     const txtPath = jobDir + '/failed_tracks.txt';
