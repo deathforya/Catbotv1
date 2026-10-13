@@ -11,7 +11,7 @@ import pino from 'pino';
 import fs from 'fs';
 import readline from 'readline';
 import { EdgeTTS } from '@andresaya/edge-tts';
-import { spawnSync } from 'child_process';
+import { spawnSync, spawn } from 'child_process';
 import ffmpegPath from 'ffmpeg-static';
 import { createCanvas, loadImage } from 'canvas';
 import { parse as twParse } from 'twemoji-parser';
@@ -679,11 +679,23 @@ const makeTTS = async (text) => {
 // ─────────────────────────────────────────────
 
 const MUSIC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-const MUSIC_MAX_TRACKS = 100;
+const MUSIC_MAX_TRACKS = 250;
 const MUSIC_DL_TIMEOUT = 120000;
 const MUSIC_NET_TIMEOUT = 20000;
-const MUSIC_MAX_FILE = 50 * 1024 * 1024;
 const MUSIC_PROGRESS_EVERY = 5;
+
+// ── size limits ───────────────────────────────
+// A) individual track: a single downloaded audio file that gets sent standalone
+//    as a WhatsApp audio message. This is a *safety* cap — keep it.
+const MUSIC_MAX_TRACK_FILE = 64 * 1024 * 1024;
+// legacy alias: track verification + test harness still read MUSIC_MAX_FILE
+const MUSIC_MAX_FILE = MUSIC_MAX_TRACK_FILE;
+// B) final playlist ZIP: sent as a WhatsApp *document*. Documents are not bound
+//    by the old 50MB audio assumption (WhatsApp documents go up to ~2GB) and
+//    Baileys streams the upload from disk with no internal size cap, so a 1GB
+//    ceiling leaves a wide safety margin over real playlists
+//    (the tested 42-track playlist is ~130MB).
+const MUSIC_MAX_PLAYLIST_ZIP = 1024 * 1024 * 1024;
 
 const MUSIC_AUDIO_MIME = {
     '.mp3': 'audio/mpeg',
@@ -742,14 +754,129 @@ const musicFetch = async (url, opts = {}) => {
     return res;
 };
 
-const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true) => {
-    const yargs = ['--no-warnings', '--no-check-certificates'];
-    if (useCookies && fs.existsSync('./store/cookies.txt')) yargs.push('--cookies', './store/cookies.txt');
-    else if (!useCookies) { }
-    else yargs.push('--cookies-from-browser', 'edge');
-    yargs.push(...args);
-    return spawnSync(YTDLP_PATH, yargs, { timeout: timeoutMs, encoding: 'utf-8', maxBuffer: 20 * 1024 * 1024 });
+// progressive download progress — yt-dlp emits these via --progress-template when onProgress is supplied
+const YTPROG_MARKER = 'YTPROG|';
+const YTPROG_TEMPLATE = 'download:' + YTPROG_MARKER +
+    '%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress._downloaded_bytes_str)s|%(progress._total_bytes_str)s';
+
+const parseYtProgressLine = (line) => {
+    const clean = line.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (!clean.startsWith(YTPROG_MARKER)) return null;
+    const parts = clean.slice(YTPROG_MARKER.length).split('|');
+    if (parts.length < 5) return null;
+    const num = (s) => { const n = parseFloat(String(s).replace('%', '')); return Number.isFinite(n) ? n : null; };
+    const str = (s) => { const v = String(s).trim(); return (!v || v === 'NA' || v === 'Unknown') ? null : v; };
+    return {
+        percent: num(parts[0]), speed: str(parts[1]), eta: str(parts[2]),
+        downloaded: str(parts[3]), total: str(parts[4])
+    };
 };
+
+// throttled per-track console reporter — callers that pass their own onProgress bypass this
+const makeMusicProgressLogger = (label = '') => {
+    let lastLogAt = 0;
+    let lastPct = -1;
+    return (p) => {
+        if (!p) return;
+        const now = Date.now();
+        const pct = p.percent;
+        const bigJump = typeof pct === 'number' && pct - lastPct >= 25;
+        if (!bigJump && now - lastLogAt < 3000) return;
+        lastLogAt = now;
+        if (typeof pct === 'number') lastPct = pct;
+        const bits = [];
+        if (typeof pct === 'number') bits.push(`${pct.toFixed(1)}%`);
+        if (p.speed) bits.push(p.speed);
+        if (p.eta) bits.push(`ETA ${p.eta}`);
+        if (p.downloaded && p.total) bits.push(`${p.downloaded}/${p.total}`);
+        else if (p.downloaded) bits.push(p.downloaded);
+        if (!bits.length) return;
+        console.log(`[MUSIC PROGRESS]${label ? ' ' + label : ''} ${bits.join(' • ')}`);
+    };
+};
+
+const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
+    const trackProgress = typeof onProgress === 'function';
+    const yargs = ['--no-warnings', '--no-check-certificates'];
+    // cookies only from the explicit file — never fall back to browser extraction
+    // (Edge cookie scraping can hang on profile locks and freeze the whole bot)
+    if (useCookies && fs.existsSync('./store/cookies.txt')) yargs.push('--cookies', './store/cookies.txt');
+    if (trackProgress) yargs.push('--newline', '--progress-delta', '1', '--progress-template', YTPROG_TEMPLATE);
+    yargs.push(...args);
+    console.log(`[MUSIC YTDLP] starting (timeout=${timeoutMs}ms): yt-dlp ${yargs.join(' ')}`);
+    const started = Date.now();
+    let stdout = '', stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let child;
+    try {
+        child = spawn(YTDLP_PATH, yargs, { windowsHide: true });
+    } catch (e) {
+        console.warn(`[MUSIC YTDLP] process error: ${e.message}`);
+        resolve({ status: null, stdout: '', stderr: String(e.message || e), signal: null, error: e });
+        return;
+    }
+    const killTree = () => {
+        try {
+            if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+            else child.kill('SIGKILL');
+        } catch { try { child.kill('SIGKILL'); } catch { } }
+    };
+    const timer = setTimeout(() => {
+        timedOut = true;
+        console.warn(`[MUSIC YTDLP] timeout after ${timeoutMs}ms — killing yt-dlp (pid ${child.pid})`);
+        killTree();
+        // safety net: if the process refuses to die, resolve anyway so the bot never hangs
+        setTimeout(() => {
+            if (!settled) {
+                console.warn('[MUSIC YTDLP] process did not exit after kill — forcing resolve');
+                finish(null, 'FORCED', null);
+            }
+        }, 5000).unref?.();
+    }, timeoutMs);
+    const finish = (status, signal, error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (trackProgress) { flushProgress('out'); flushProgress('err'); }
+        const ms = Date.now() - started;
+        if (timedOut) console.warn(`[MUSIC YTDLP] timeout after ${timeoutMs}ms (killed)`);
+        else console.log(`[MUSIC YTDLP] finished: status=${status} signal=${signal || '-'} in ${ms}ms`);
+        if (error) console.warn(`[MUSIC YTDLP] process error: ${error.message}`);
+        if (status !== 0 && !timedOut && stderr) console.warn(`[MUSIC YTDLP] stderr: ${stderr.slice(-400)}`);
+        resolve({ status, stdout, stderr: stderr || (timedOut ? `yt-dlp timed out after ${timeoutMs}ms` : ''), signal, error: error || null });
+    };
+    // line-buffer both streams so a YTPROG marker never gets split across chunks
+    const progBuf = { out: '', err: '' };
+    const feedProgress = (key, chunk) => {
+        progBuf[key] += chunk;
+        if (progBuf[key].length > 64 * 1024) progBuf[key] = progBuf[key].slice(-4096); // safety: never buffer unbounded junk
+        const lines = progBuf[key].split('\n');
+        progBuf[key] = lines.pop();
+        for (const line of lines) emitProgress(line);
+    };
+    const flushProgress = (key) => {
+        const rest = progBuf[key];
+        progBuf[key] = '';
+        if (rest) emitProgress(rest);
+    };
+    const emitProgress = (line) => {
+        const p = parseYtProgressLine(line);
+        if (!p) return;
+        try { onProgress(p); } catch (e) { console.warn('[MUSIC PROGRESS] callback error:', e.message); }
+    };
+    if (child.stdout) child.stdout.on('data', (d) => {
+        stdout += d;
+        if (trackProgress) feedProgress('out', String(d));
+        if (stdout.length > 20 * 1024 * 1024) { console.warn('[MUSIC YTDLP] stdout exceeded 20MB — killing yt-dlp'); killTree(); }
+    });
+    if (child.stderr) child.stderr.on('data', (d) => {
+        stderr += d;
+        if (trackProgress) feedProgress('err', String(d));
+    });
+    child.on('error', (e) => { clearTimeout(timer); finish(null, null, e); });
+    child.on('close', (code, signal) => finish(code, signal, null));
+});
 
 // ─────────────────────────────────────────────
 //  REUSABLE YOUTUBE SEARCH + DOWNLOAD HELPER
@@ -757,8 +884,8 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true) => {
 // ─────────────────────────────────────────────
 const searchYouTube = async (query, maxResults = 5) => {
     const args = [`ytsearch${maxResults}:${query}`, '--js-runtimes', 'node', '--dump-json', '--flat-playlist', '--no-warnings'];
-    let result = runYtDlp(args, 30000);
-    if (result.status !== 0) result = runYtDlp(args, 30000, false);
+    let result = await runYtDlp(args, 30000);
+    if (result.status !== 0) result = await runYtDlp(args, 30000, false);
     if (result.status !== 0 || !result.stdout) throw new Error('YouTube search failed');
     return (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
@@ -1229,7 +1356,7 @@ const verifyMusicDownload = (res, targetDuration) => {
     let size = 0;
     try { size = fs.statSync(res.filePath).size; } catch { return 'cannot read downloaded file'; }
     if (size <= 0) return 'downloaded file is empty';
-    if (size > MUSIC_MAX_FILE) return 'file exceeds 50MB WhatsApp limit';
+    if (size > MUSIC_MAX_FILE) return `file exceeds ${fmtSize(MUSIC_MAX_FILE)} track limit`;
     if (targetDuration && targetDuration >= 30) {
         const actual = probeAudioDuration(res.filePath);
         if (actual && actual >= 5) {
@@ -1273,8 +1400,9 @@ const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
     const target = analyzeTrackMeta(track);
     const stats = {
         queries: 0, searchFailures: 0, candidates: 0, downloads: 0,
-        searchFallbacks: 0, downloadFallbacks: 0
+        searchFallbacks: 0, downloadFallbacks: 0, progress: null
     };
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : makeMusicProgressLogger(String(track && track.title ? track.title : '').slice(0, 40));
     const queries = generateYouTubeQueries(target);
     if (!target.core || !queries.length) throw resolveError('track has no usable title', stats);
 
@@ -1353,8 +1481,13 @@ const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
             tried.add(cand.item.id);
             const out = musicCandidateOut(outPathNoExt, attempts);
             const url = `https://www.youtube.com/watch?v=${cand.item.id}`;
+            const progressCb = (p) => {
+                const snap = { ...p, attempt: attempts };
+                stats.progress = snap;
+                try { onProgress(snap); } catch (e) { console.warn('[MUSIC PROGRESS] callback error:', e.message); }
+            };
             try {
-                const r = await download(url, out);
+                const r = await download(url, out, { onProgress: progressCb });
                 const vErr = verifyMusicDownload(r, target.duration);
                 if (vErr) throw new Error(`verification failed: ${vErr}`);
                 r.candidate = cand.item;
@@ -1392,11 +1525,12 @@ const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
     return result;
 };
 
-const downloadYouTubeAudio = async (url, outPathNoExt) => {
+const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     if (!url || typeof url !== 'string' || !url.trim()) {
         throw new Error('YouTube URL is missing');
     }
     url = url.trim();
+    const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : makeMusicProgressLogger();
     console.log(`[MUSIC DOWNLOAD] URL: ${url}`);
     const { dir, base: rawBase } = splitDirFile(outPathNoExt);
     const base = rawBase.replace(/%/g, '');
@@ -1405,26 +1539,39 @@ const downloadYouTubeAudio = async (url, outPathNoExt) => {
     const primarySelector = 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]/bestaudio[ext=mp3]/bestaudio';
     const fallbackSelector = 'bestaudio';
 
-    const runWithSelector = (selector, useCookies = true) => runYtDlp([
-        '--js-runtimes', 'node',
-        '--no-playlist',
-        '--max-filesize', '55m',
-        '-f', selector,
-        '-o', outPathNoExt + '.%(ext)s',
-        url
-    ], MUSIC_DL_TIMEOUT, useCookies);
+    // wipe any partial/leftover output from a previous attempt so a stale
+    // .part file can never be mistaken for the finished audio file
+    const clearPartial = () => {
+        try {
+            if (!fs.existsSync(dir)) return;
+            for (const f of fs.readdirSync(dir)) {
+                if (f.startsWith(base + '.')) { try { fs.unlinkSync(`${dir}/${f}`); } catch { } }
+            }
+        } catch { }
+    };
+    const runWithSelector = async (selector, useCookies = true) => {
+        clearPartial();
+        return runYtDlp([
+            '--js-runtimes', 'node',
+            '--no-playlist',
+            '--max-filesize', '55m',
+            '-f', selector,
+            '-o', outPathNoExt + '.%(ext)s',
+            url
+        ], MUSIC_DL_TIMEOUT, useCookies, onProgress);
+    };
 
-    let result = runWithSelector(primarySelector);
+    let result = await runWithSelector(primarySelector);
     if (result.status !== 0) {
         console.warn('[MUSIC] primary format failed, trying fallback selector');
-        result = runWithSelector(fallbackSelector);
+        result = await runWithSelector(fallbackSelector);
     }
     if (result.status !== 0) {
         console.warn('[MUSIC] fallback format failed, retrying without cookies');
-        result = runWithSelector(fallbackSelector, false);
+        result = await runWithSelector(fallbackSelector, false);
     }
     if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-150));
-    const found = fs.readdirSync(dir).find(f => f.startsWith(base + '.'));
+    const found = fs.readdirSync(dir).find(f => f.startsWith(base + '.') && !/\.(part|ytdl)$/i.test(f));
     if (!found) throw new Error('audio file not found after download');
     let filePath = (dir === '.' ? '' : dir + '/') + found;
     let ext = found.slice(found.lastIndexOf('.')).toLowerCase();
@@ -1445,7 +1592,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt) => {
     const size = fs.statSync(filePath).size;
     if (size > MUSIC_MAX_FILE) {
         try { fs.unlinkSync(filePath); } catch { }
-        throw new Error('track exceeds 50MB WhatsApp limit');
+        throw new Error(`track exceeds ${fmtSize(MUSIC_MAX_FILE)} limit`);
     }
     return { filePath, ext, size };
 };
@@ -1454,8 +1601,8 @@ const getYouTubeMeta = async (url, kind) => {
     const args = ['--js-runtimes', 'node', '--dump-json', '--no-warnings'];
     args.push(kind === 'playlist' ? '--flat-playlist' : '--no-playlist');
     args.push(url);
-    let result = runYtDlp(args, 60000);
-    if (result.status !== 0) result = runYtDlp(args, 60000, false);
+    let result = await runYtDlp(args, 60000);
+    if (result.status !== 0) result = await runYtDlp(args, 60000, false);
     if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-200));
     const entries = (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
@@ -1786,16 +1933,16 @@ class Session {
         this.self = null;
         this.didPair = false;
 
-// ── pairing dashboard state ─────────────────
-    this.pairingCode = null;
-    this.pairingPhone = null;
-    this.pairingGeneratedTime = null;
-    this.pairingStatus = 'idle'; // idle, created, pending, connecting, connected, failed, expired
-    this.pairingLastUpdated = new Date();
-    this.pairingExpiresAt = null; // timestamp when pairing code expires (typically 5-10 min)
-    this.pairingReason = null; // human-readable failure/exit reason for frontend
+        // ── pairing dashboard state ─────────────────
+        this.pairingCode = null;
+        this.pairingPhone = null;
+        this.pairingGeneratedTime = null;
+        this.pairingStatus = 'idle'; // idle, created, pending, connecting, connected, failed, expired
+        this.pairingLastUpdated = new Date();
+        this.pairingExpiresAt = null; // timestamp when pairing code expires (typically 5-10 min)
+        this.pairingReason = null; // human-readable failure/exit reason for frontend
 
-    this.nameLoops = new Map();
+        this.nameLoops = new Map();
         this.wordLoop = new Map();
         this.timeLoop = new Map(); // timenc — live clock NC
 
@@ -2165,12 +2312,12 @@ class Session {
                 await this.send(chat, TARGET_MENU());
                 return;
             }
-            
+
             // --- Admin Menu---
             if (cmd === `${PREFIX}adminmenu` && allowed) {
                 await this.send(chat, ADMIN_MENU());
                 return;
-             }
+            }
 
             // --- Admin Menu---
             if (cmd === `${PREFIX}adminmenu` && allowed) {
@@ -4219,7 +4366,7 @@ class Session {
                             failed.push(`${i + 1}. ${t.title}`);
                             console.warn(`[MUSIC] yt track ${i + 1} failed:`, e.message);
                         }
-                        if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length}`);
+                        if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length} • ✅ ${ok.length} • ❌ ${failed.length}`);
                     }
                     if (!ok.length) { await fail(`no tracks could be downloaded\n┃ ${g('the playlist may be private or deleted')}`); return; }
 
@@ -4228,9 +4375,20 @@ class Session {
                     let zipSize;
                     try { zipSize = createZip(ok, zipPath); }
                     catch (e) { await fail(`zip creation failed: ${e.message}`); return; }
-                    if (zipSize > MUSIC_MAX_FILE) { await fail(`zip too large: ${fmtSize(zipSize)}`); return; }
 
-                    await this.socket.sendMessage(chat, { document: fs.readFileSync(zipPath), mimetype: 'application/zip', fileName: zipName });
+                    console.log(`[MUSIC ZIP] tracks: ${ok.length}`);
+                    console.log(`[MUSIC ZIP] size: ${fmtSize(zipSize)}`);
+                    console.log(`[MUSIC ZIP] limit: ${fmtSize(MUSIC_MAX_PLAYLIST_ZIP)}`);
+                    if (zipSize > MUSIC_MAX_PLAYLIST_ZIP) { await fail(`zip too large: ${fmtSize(zipSize)} (max ${fmtSize(MUSIC_MAX_PLAYLIST_ZIP)})`); return; }
+
+                    console.log('[MUSIC ZIP] sending ZIP...');
+                    try {
+                        await this.socket.sendMessage(chat, { document: { url: zipPath }, mimetype: 'application/zip', fileName: zipName });
+                        console.log('[MUSIC ZIP] sent successfully');
+                    } catch (e) {
+                        console.log(`[MUSIC ZIP] send failed: ${e?.message || e}`);
+                        throw e;
+                    }
                     let msg = `✅ *${g('playlist ready')}*\n📦 ${ok.length} ${g('tracks')} • ${fmtSize(zipSize)}\n📻 YouTube`;
                     if (failed.length) {
                         msg += `\n━━━━━━━━━━━━━━━━━━━━\n⚠️ ${g('downloaded')}: ${ok.length}/${meta.tracks.length}\n❌ ${g('failed')}: ${failed.length}`;
@@ -4315,7 +4473,7 @@ class Session {
                         console.warn(`[MUSIC] track ${t.trackNumber || i + 1} failed:`, failReason,
                             st ? `(queries=${st.queries} candidates=${st.candidates} downloads=${st.downloads})` : '');
                     }
-                    if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length}`);
+                    if ((i + 1) % MUSIC_PROGRESS_EVERY === 0) await send(`🎵 ${g('track')} ${i + 1}/${meta.tracks.length} • ✅ ${ok.length} • ❌ ${failed.length}`);
                 }
                 console.log(`[MUSIC STATS] total=${meta.tracks.length} success=${ok.length} failed=${failed.length} search_fallback=${searchFallbackCount} candidate_fallback=${candidateFallbackCount}`);
 
@@ -4343,9 +4501,20 @@ class Session {
                 let zipSize;
                 try { zipSize = createZip(ok, zipPath); }
                 catch (e) { await fail(`zip creation failed: ${e.message}`); return; }
-                if (zipSize > MUSIC_MAX_FILE) { await fail(`zip too large: ${fmtSize(zipSize)}`); return; }
 
-                await this.socket.sendMessage(chat, { document: fs.readFileSync(zipPath), mimetype: 'application/zip', fileName: zipName });
+                console.log(`[MUSIC ZIP] tracks: ${ok.length}`);
+                console.log(`[MUSIC ZIP] size: ${fmtSize(zipSize)}`);
+                console.log(`[MUSIC ZIP] limit: ${fmtSize(MUSIC_MAX_PLAYLIST_ZIP)}`);
+                if (zipSize > MUSIC_MAX_PLAYLIST_ZIP) { await fail(`zip too large: ${fmtSize(zipSize)} (max ${fmtSize(MUSIC_MAX_PLAYLIST_ZIP)})`); return; }
+
+                console.log('[MUSIC ZIP] sending ZIP...');
+                try {
+                    await this.socket.sendMessage(chat, { document: { url: zipPath }, mimetype: 'application/zip', fileName: zipName });
+                    console.log('[MUSIC ZIP] sent successfully');
+                } catch (e) {
+                    console.log(`[MUSIC ZIP] send failed: ${e?.message || e}`);
+                    throw e;
+                }
                 let msg = `✅ *${g('playlist ready')}*\n📦 ${ok.length} ${g('tracks')} • ${fmtSize(zipSize)}\n📻 ${platformLabel}`;
 
                 if (failed.length) {
@@ -5033,13 +5202,13 @@ function renderPairing(req, res) {
     const views = sessions.map(s => s.getPairingView()).filter(Boolean);
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const STATUS_META = {
-        pending:    { label: 'PENDING',    cls: 'pending' },
+        pending: { label: 'PENDING', cls: 'pending' },
         connecting: { label: 'CONNECTING', cls: 'connecting' },
-        connected:  { label: 'CONNECTED',  cls: 'connected' },
-        failed:     { label: 'FAILED',     cls: 'failed' },
-        expired:    { label: 'EXPIRED',    cls: 'expired' },
-        closed:     { label: 'DISCONNECTED', cls: 'closed' },
-        idle:       { label: 'DISCONNECTED', cls: 'closed' }
+        connected: { label: 'CONNECTED', cls: 'connected' },
+        failed: { label: 'FAILED', cls: 'failed' },
+        expired: { label: 'EXPIRED', cls: 'expired' },
+        closed: { label: 'DISCONNECTED', cls: 'closed' },
+        idle: { label: 'DISCONNECTED', cls: 'closed' }
     };
 
     let cardsHtml = '';
