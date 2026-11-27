@@ -1,4 +1,3 @@
-
 name: Keep Render Awake
 
 on:
@@ -15,7 +14,10 @@ jobs:
         run: sleep 10
 
       - name: Ping Render Health Endpoint
+        env:
+          RENDER_URL: ${{ vars.RENDER_URL || 'https://catbotv1.onrender.com' }}
         run: |
-          echo "Pinging Render..."
-          curl -L --retry 3 --retry-delay 5 --max-time 30 https://catbotv1.onrender.com/healthz
+          set -euo pipefail
+          echo "Pinging $RENDER_URL/healthz"
+          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --max-time 30 "$RENDER_URL/healthz"
           echo "Finished at $(date)"

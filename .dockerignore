@@ -1,0 +1,17 @@
+node_modules
+npm-debug.log*
+store
+sessions
+bin
+*.exe
+.env
+.env.*
+!.env.example
+.git
+.github
+*.log
+_ziptest_*.mjs
+.venv/
+__pycache__/
+.hub-test-libs/
+.hub-verification/

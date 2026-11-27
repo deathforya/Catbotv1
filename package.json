@@ -1,23 +1,36 @@
 {
-  "name": "catbotv1",
-  "version": "1.0.0",
-  "description": "Catastrophe WhatsApp Bot",
+  "name": "catbot",
+  "version": "2.0.0",
+  "description": "Interactive WhatsApp utility hub for files, media, music and group administration",
   "main": "Catbotv1.js",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node Catbotv1.js",
-    "dev": "node Catbotv1.js"
+    "dev": "node --watch Catbotv1.js",
+    "postinstall": "node scripts/setup-python.js",
+    "setup:python": "node scripts/setup-python.js",
+    "check": "node --check Catbotv1.js",
+    "test": "node --test tests/hub.test.js tests/retained.test.js"
   },
-  "keywords": [],
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "file-conversion",
+    "media"
+  ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "@andresaya/edge-tts": "^1.8.0",
-    "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^7.0.0-rc13",
     "canvas": "^3.2.3",
+    "dotenv": "^16.4.7",
     "express": "^4.22.2",
     "ffmpeg-static": "^5.3.0",
+    "file-type": "21.3.4",
     "pino": "^10.3.1",
     "twemoji-parser": "^14.0.0"
   }

@@ -9,3 +9,7 @@ yt-dlp.exe
 ffmpeg.exe
 yt-dlp
 ffmpeg
+.venv/
+__pycache__/
+.hub-test-libs/
+.hub-verification/
