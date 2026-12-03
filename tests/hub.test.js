@@ -175,11 +175,21 @@ test('utility concurrency defaults are reduced on Render',async()=>{
     try{
         const render=await import('../hub/jobs.js?render=true');
         assert.equal(render.utilityConcurrencyLimit,1);
+        const release=render.acquireProcessingSlot();
+        assert.ok(release);
+        try {
+            assert.equal(render.acquireProcessingSlot(),null);
+            await assert.rejects(render.runUtility(context(),{},null),/processing slot is busy/i);
+        } finally { release(); }
+        const next=render.acquireProcessingSlot();
+        assert.ok(next);
+        next();
     }finally{delete process.env.RENDER;}
 });
 
 test('health probe reports worker and tool status without secrets',async()=>{
-    const health=await probeHealth();
+    const [health, simultaneous]=await Promise.all([probeHealth(),probeHealth()]);
+    assert.equal(health,simultaneous);
     for(const value of [health.worker.interpreterResolved,health.worker.dependencies,
         health.tools.ffmpeg,health.tools.ytDlp,health.tools.office,health.tools.tesseract])
         assert.equal(typeof value,'boolean');

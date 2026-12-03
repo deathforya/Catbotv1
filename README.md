@@ -137,6 +137,7 @@ Open `http://localhost:3000`, pair a device, and send `Hi` to the bot. Send
 | `UTILITY_MAX_PIXELS` | 8M on Render / 20M else | Maximum image pixels |
 | `UTILITY_MAX_PAGE_PIXELS` | 4M on Render / 12M else | Maximum PDF page pixels |
 | `UTILITY_MAX_JOBS` | 1 on Render / 2 else | Concurrent utility workers |
+| `CATBOT_LOW_RESOURCE` | Enabled on Render | Use `1` for small self-hosted servers or `0` to use regular defaults. Shares one slot across downloads, media and file processing. |
 
 No `AI_API_KEY`, `GEMINI_API_KEY` or similar variable is read anywhere.
 

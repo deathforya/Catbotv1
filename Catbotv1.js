@@ -17,10 +17,12 @@ import pino from 'pino';
 import express from 'express';
 import { mediaOf } from './hub/media.js';
 import { UtilityMenu } from './hub/menu.js';
-import { runUtility, receiveFile, discardFiles, pythonExecutable, cleanupOrphanedJobs } from './hub/jobs.js';
+import {
+    runUtility, receiveFile, discardFiles, pythonExecutable, cleanupOrphanedJobs,
+    acquireProcessingSlot, lowResourceMode
+} from './hub/jobs.js';
 import { EdgeTTS } from '@andresaya/edge-tts';
 import ffmpegStatic from 'ffmpeg-static';
-import { createCanvas, loadImage } from 'canvas';
 import { parse as twParse } from 'twemoji-parser';
 
 // ============================================================
@@ -325,6 +327,7 @@ export const registry = {
             adminOnly: Boolean(definition.adminOnly),
             groupOnly: Boolean(definition.groupOnly),
             botAdminRequired: Boolean(definition.botAdminRequired),
+            usesMediaProcessing: Boolean(definition.usesMediaProcessing),
             run: definition.run
         };
         commands.set(name, command);
@@ -430,7 +433,8 @@ function ensureYtDlp() {
 const spawnFfmpeg = ({ args, input = null, timeout = 120_000, maxBytes = 32 * 1024 * 1024 }) => new Promise(resolve => {
     let child;
     try {
-        child = spawn(FFMPEG_PATH, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const ffmpegArgs = lowResourceMode ? ['-filter_threads', '1', '-filter_complex_threads', '1', ...args] : args;
+        child = spawn(FFMPEG_PATH, ffmpegArgs, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (error) {
         resolve({ status: null, stdout: Buffer.alloc(0), stderr: '', timedOut: false, error });
         return;
@@ -491,9 +495,9 @@ const MUSIC_NET_TIMEOUT = 20_000;
 
 const MUSIC_MAX_TRACK_FILE = 64 * 1024 * 1024;
 const MUSIC_MAX_FILE = MUSIC_MAX_TRACK_FILE;
-const MUSIC_MAX_PLAYLIST_ZIP = process.env.RENDER ? 256 * 1024 * 1024 : 1024 * 1024 * 1024;
+const MUSIC_MAX_PLAYLIST_ZIP = lowResourceMode ? 256 * 1024 * 1024 : 1024 * 1024 * 1024;
 const mediaJobs = new Set();
-const maxMediaJobs = Math.max(1, Number(process.env.MUSIC_MAX_JOBS) || (process.env.RENDER ? 1 : 2));
+const maxMediaJobs = Math.max(1, Number(process.env.MUSIC_MAX_JOBS) || (lowResourceMode ? 1 : 2));
 
 export const withMediaSlot = async (ctx, task) => {
     const key = (ctx.bot?.id || '') + '/' + ctx.sender;
@@ -505,9 +509,17 @@ export const withMediaSlot = async (ctx, task) => {
         await ctx.reply('⏳ Download slots are busy. Try again shortly.');
         return;
     }
+    const release = acquireProcessingSlot();
+    if (!release) {
+        await ctx.reply('⏳ The processing slot is busy. Try again shortly.');
+        return;
+    }
     mediaJobs.add(key);
     try { return await task(); }
-    finally { mediaJobs.delete(key); }
+    finally {
+        mediaJobs.delete(key);
+        release();
+    }
 };
 
 const MUSIC_AUDIO_MIME = {
@@ -1811,7 +1823,7 @@ const PIC_COLORS = {
 
 const emojiCache = new Map();
 
-const loadEmoji = async (url) => {
+const loadEmoji = async (url, loadImage) => {
     if (emojiCache.has(url)) return emojiCache.get(url);
     try {
         const cdnUrl = url.replace(/https:\/\/[^/]+\/v\/[^/]+\/72x72\//,
@@ -1840,6 +1852,7 @@ const tokenize = (text) => {
 };
 
 async function generateTextImage(text, fontKey = 'arial', colorKey = 'black') {
+    const { createCanvas, loadImage } = await import('canvas');
     const fontFamily = PIC_FONTS[fontKey] || 'Arial';
     const fillColor = PIC_COLORS[colorKey] || '#000000';
     const S = PIC_SIZE;
@@ -1885,9 +1898,10 @@ async function generateTextImage(text, fontKey = 'arial', colorKey = 'black') {
         lines.forEach((ln, i) => ctx.fillText(ln, S / 2, startY + i * lh));
     } else {
         const emojiImgs = new Map();
-        await Promise.all(tokens.filter(t => t.type === 'emoji').map(async t => {
-            const img = await loadEmoji(t.url);
-            if (img) emojiImgs.set(t.char, img);
+        const emojis = new Map(tokens.filter(t => t.type === 'emoji').map(t => [t.char, t.url]));
+        await Promise.all([...emojis].map(async ([char, url]) => {
+            const img = await loadEmoji(url, loadImage);
+            if (img) emojiImgs.set(char, img);
         }));
 
         let fs = 80;
@@ -2416,6 +2430,7 @@ const download = (raw) => downloadMediaMessage(raw, 'buffer', {});
 
 registry.register({
     name: 'sticker',
+    usesMediaProcessing: true,
     aliases: ['s'],
     category: 'Media',
     description: 'Convert an image or short video into a sticker',
@@ -2445,6 +2460,7 @@ registry.register({
 
 registry.register({
     name: 'toimg',
+    usesMediaProcessing: true,
     aliases: ['toimage'],
     category: 'Media',
     description: 'Convert a sticker back into an image',
@@ -2472,6 +2488,7 @@ registry.register({
 
 registry.register({
     name: 'tts',
+    usesMediaProcessing: true,
     aliases: ['say'],
     category: 'Media',
     description: 'Convert text into a voice note',
@@ -2508,6 +2525,7 @@ registry.register({
 
 registry.register({
     name: 'pic',
+    usesMediaProcessing: true,
     aliases: ['quote'],
     category: 'Media',
     description: 'Render text onto a shareable image',
@@ -3056,11 +3074,18 @@ export class Session {
         }
 
         const ctx = this._buildContext({ raw, chat, sender, isGroup, text, parsed, settings, senderIsOwner });
+        const release = command.usesMediaProcessing ? acquireProcessingSlot() : null;
+        if (command.usesMediaProcessing && !release) {
+            await ctx.reply('⏳ The processing slot is busy. Try again shortly.');
+            return;
+        }
         try {
             await command.run(ctx);
         } catch (e) {
             logger.error(`[${this.id}] !${command.name} failed: ${e.message}`);
             await ctx.reply(`❌ Something went wrong while running *${PREFIX}${command.name}*.`);
+        } finally {
+            release?.();
         }
     }
 
@@ -4147,8 +4172,15 @@ const WORKER_IMPORT_PROBE = [
 ].join('\n');
 
 let healthCache = { at: 0, value: null };
+let healthRefresh;
+
 export async function probeHealth() {
     if (healthCache.value && Date.now() - healthCache.at < 60_000) return healthCache.value;
+    healthRefresh ??= refreshHealth().finally(() => { healthRefresh = null; });
+    return healthRefresh;
+}
+
+async function refreshHealth() {
     const python = pythonExecutable();
     const dependencies = await probe(python, ['-B', '-c', WORKER_IMPORT_PROBE], 5000, /deps-ok/);
     const value = {

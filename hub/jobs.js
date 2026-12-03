@@ -16,16 +16,26 @@ const worker = fileURLToPath(new URL('../workers/main.py',import.meta.url));
 const active = new Set();
 const uploads = new Set();
 const directories = new Set();
-const onRender = Boolean(process.env.RENDER);
+export const lowResourceMode = process.env.CATBOT_LOW_RESOURCE === '1' ||
+    (process.env.CATBOT_LOW_RESOURCE !== '0' && Boolean(process.env.RENDER));
+let processingActive = false;
+
+export function acquireProcessingSlot() {
+    if (!lowResourceMode) return () => {};
+    if (processingActive) return null;
+    processingActive = true;
+    return () => { processingActive = false; };
+}
+
 export const pythonExecutable = () => process.env.UTILITY_PYTHON ||
     (existsSync(localPython) ? localPython : null) ||
     (process.platform === 'win32' ? 'python' : 'python3');
 const budget = {
-    UTILITY_MEMORY_MB: process.env.UTILITY_MEMORY_MB || (onRender ? '448' : '1536'),
-    UTILITY_MAX_PIXELS: process.env.UTILITY_MAX_PIXELS || (onRender ? '8000000' : '20000000'),
-    UTILITY_MAX_PAGE_PIXELS: process.env.UTILITY_MAX_PAGE_PIXELS || (onRender ? '4000000' : '12000000')
+    UTILITY_MEMORY_MB: process.env.UTILITY_MEMORY_MB || (lowResourceMode ? '448' : '1536'),
+    UTILITY_MAX_PIXELS: process.env.UTILITY_MAX_PIXELS || (lowResourceMode ? '8000000' : '20000000'),
+    UTILITY_MAX_PAGE_PIXELS: process.env.UTILITY_MAX_PAGE_PIXELS || (lowResourceMode ? '4000000' : '12000000')
 };
-const maxUtilityJobs = Math.max(1, Number(process.env.UTILITY_MAX_JOBS) || (onRender ? 1 : 2));
+const maxUtilityJobs = Math.max(1, Number(process.env.UTILITY_MAX_JOBS) || (lowResourceMode ? 1 : 2));
 export const utilityConcurrencyLimit = maxUtilityJobs;
 export const problem = publicMessage => Object.assign(new Error(publicMessage),{publicMessage});
 const canonical = ext => ({jpeg:'jpg',heif:'heic',m4v:'mp4',oga:'ogg',opus:'ogg',tgz:'gz',aif:'aiff'}[ext] || ext);
@@ -189,6 +199,8 @@ export async function runUtility(ctx,s,ffmpeg,override) {
     const user = (ctx.bot?.id || '') + '/' + ctx.sender;
     if (active.has(user)) throw problem('Finish your current processing job before starting another.');
     if (active.size>=maxUtilityJobs) throw problem('The processing slot is busy. Try again shortly.');
+    const release = acquireProcessingSlot();
+    if (!release) throw problem('The processing slot is busy. Try again shortly.');
     active.add(user);
     try {
         const names = await invokeWorker(s.dir,{category:s.op.category,key:override || s.op.key,
@@ -210,5 +222,8 @@ export async function runUtility(ctx,s,ffmpeg,override) {
             const sent = await ctx.sock.sendMessage(ctx.chat,{document:{url:path.join(s.dir,fileName)},fileName,mimetype});
             ctx.bot._trackSent(sent?.key?.id);
         }
-    } finally { active.delete(user); }
+    } finally {
+        active.delete(user);
+        release();
+    }
 }
