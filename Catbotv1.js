@@ -4171,7 +4171,7 @@ function startWebServer(hub) {
     app.get('/healthz', async (req, res) => {
         const info = await probeHealth();
         const connected = hub.getOnline().length;
-        const ready = connected > 0 && info.worker.dependencies;
+        const ready = info.worker.dependencies;
         res.status(ready ? 200 : 503).json({
             status: ready ? 'ok' : 'degraded',
             uptime: process.uptime(),

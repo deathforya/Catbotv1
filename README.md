@@ -206,8 +206,8 @@ silently.
    warning when saved sessions have no local auth state.
 6. `RENDER` is set by the platform and automatically lowers worker memory,
    image/pixel and concurrency limits to free-tier levels.
-7. `/healthz` returns HTTP 200 only when a WhatsApp session is connected and
-   the Python worker dependencies import. Otherwise it returns 503 with
+7. `/healthz` returns HTTP 200 when the Python worker dependencies import,
+   including before WhatsApp pairing. If the imports fail, it returns 503 with
    `status: "degraded"` and reports optional tools as booleans — no tokens,
    paths or other secrets are exposed. The keepalive workflow fails on HTTP
    errors; set the repository variable `RENDER_URL` to your service origin
