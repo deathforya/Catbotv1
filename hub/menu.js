@@ -14,6 +14,19 @@ export function responseId(message) {
         m.buttonsResponseMessage?.selectedButtonId ?? m.templateButtonReplyMessage?.selectedId ?? null;
 }
 
+function isPasswordOption(state) {
+    return state?.phase === 'option' && state.op.options[state.step]?.[0] === 'password';
+}
+
+function textChoice(ctx, state) {
+    const match = /^#([1-9]\d?)$/.exec(ctx.text);
+    if (!match || !state?.last) return null;
+    const quotedId = ctx.getQuoted?.()?.key?.id;
+    if (isPasswordOption(state) && (!quotedId || quotedId !== state.textMenuId)) return null;
+    if (quotedId && quotedId !== state.textMenuId) return 'hub.invalid-choice';
+    return state.last[1][Number(match[1]) - 1]?.[0] ?? 'hub.invalid-choice';
+}
+
 export async function sendList(ctx, body, rows, legacy = false) {
     const sections = [{ title: 'Choose an option', rows: rows.map(([id,title]) => ({id,title})) }];
     const content = legacy ? {listMessage:{ title:'Catbot',description:body,buttonText:'Choose',listType:1,
@@ -59,12 +72,24 @@ export class UtilityMenu {
         s.choices = new Map(rows.map(([id])=>['hub.'+token+'.'+id,id]));
         const wire = rows.map(([id,title])=>['hub.'+token+'.'+id,title]);
         s.last = [body,wire];
-        await (this.services.sendList || sendList)(ctx,body,wire);
+        const options = rows.map(([,title],index) => `#${index + 1} ${title}`).join('\n');
+        const instructions = isPasswordOption(s)
+            ? 'Quote this menu when choosing an option like #1. Send passwords separately.'
+            : 'Reply with an option number, for example #1.';
+        const sent = await ctx.reply(`${body}\n\n${options}\n\n${instructions}`);
+        s.textMenuId = sent?.key?.id;
+        if (s.textOnly) return;
+        try {
+            await (this.services.sendList || sendList)(ctx,body,wire);
+        } catch (error) {
+            if (!sent) throw error;
+        }
     }
     fresh(ctx,category) {
         const key = this.key(ctx);
+        const textOnly = this.states.get(key)?.textOnly;
         this.drop(key);
-        const s = { category, until:Date.now()+ttl, controller:new AbortController(),files:[],options:{},step:0,page:0 };
+        const s = { category, textOnly, until:Date.now()+ttl, controller:new AbortController(),files:[],options:{},step:0,page:0 };
         if (ctx.bot?.send) {
             const {bot,chat,sender} = ctx;
             s.notifyExpiry = () => bot.send(chat,'@'+sender.split('@')[0]+' your operation expired. Send Hi to start again.',[sender]);
@@ -87,9 +112,11 @@ export class UtilityMenu {
     }
     async handle(ctx,parsed,dispatch) {
         const key = this.key(ctx);
-        const id = responseId(ctx.raw.message);
-        if (id===null && !this.states.has(key) && !/^(hi|hey|hello|menu)$/i.test(ctx.text) && !['menu','commands','help'].includes(parsed?.name)) return false;
         const current = this.states.get(key);
+        const interactiveChoice = responseId(ctx.raw.message);
+        const typedChoice = interactiveChoice === null ? textChoice(ctx,current) : null;
+        const id = interactiveChoice ?? typedChoice;
+        if (id===null && !this.states.has(key) && !/^(hi|hey|hello|menu)$/i.test(ctx.text) && !['menu','commands','help'].includes(parsed?.name)) return false;
         if (this.lanes.has(key) && current?.phase==='upload' && current.choices?.get(id)==='CANCEL') {
             this.drop(key);
             await ctx.reply('Cancelled. Send Hi to open the menu.');
@@ -99,7 +126,7 @@ export class UtilityMenu {
         if (lane.count >= 14) return true;
         this.lanes.set(key,lane);
         lane.count++;
-        const next = lane.tail.then(()=>this.route(ctx,parsed,dispatch,id));
+        const next = lane.tail.then(()=>this.route(ctx,parsed,dispatch,id,typedChoice !== null));
         lane.tail = next.catch(()=>{});
         try { return await next; }
         catch {
@@ -110,7 +137,7 @@ export class UtilityMenu {
             if (!--lane.count) this.lanes.delete(key);
         }
     }
-    async route(ctx,parsed,dispatch,wire) {
+    async route(ctx,parsed,dispatch,wire,fromText) {
         const key = this.key(ctx);
         let s = this.states.get(key);
         if (s?.until <= Date.now()) { this.drop(key); s = null; }
@@ -119,7 +146,8 @@ export class UtilityMenu {
             if (typeof wire === 'string' && wire.startsWith('hub.')) await ctx.reply('That menu has expired or belongs to another participant. Send Hi for your own menu.');
             return true;
         }
-        const passwordInput = s?.phase==='option' && s.op.options[s.step]?.[0]==='password';
+        if (id) s.textOnly = fromText;
+        const passwordInput = isPasswordOption(s);
         if (id==='HOME' || (!id && !passwordInput && ((!['command','option'].includes(s?.phase) && /^(hi|hey|hello|menu)$/i.test(ctx.text)) ||
             (['menu','help','commands'].includes(parsed?.name) && !parsed.argText)))) {
             if (!s && this.states.size>=128) { await ctx.reply('The hub is busy. Try again shortly.'); return true; }
