@@ -4175,14 +4175,18 @@ let healthCache = { at: 0, value: null };
 let healthRefresh;
 
 export async function probeHealth() {
-    if (healthCache.value && Date.now() - healthCache.at < 60_000) return healthCache.value;
+    const cached = healthCache.value;
+    const healthy = cached?.worker.dependencies;
+    const cacheMs = healthy ? 60_000 : 10_000;
+    if (cached && Date.now() - healthCache.at < cacheMs) return cached;
     healthRefresh ??= refreshHealth().finally(() => { healthRefresh = null; });
-    return healthRefresh;
+    return healthy ? cached : healthRefresh;
 }
 
 async function refreshHealth() {
     const python = pythonExecutable();
-    const dependencies = await probe(python, ['-B', '-c', WORKER_IMPORT_PROBE], 5000, /deps-ok/);
+    const importTimeout = lowResourceMode ? 15_000 : 5_000;
+    const dependencies = await probe(python, ['-B', '-c', WORKER_IMPORT_PROBE], importTimeout, /deps-ok/);
     const value = {
         worker: { interpreterResolved: Boolean(python), dependencies },
         tools: {
