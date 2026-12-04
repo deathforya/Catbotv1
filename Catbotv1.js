@@ -15,6 +15,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import express from 'express';
+import { fetchWorkerAudio } from './lib/audio-worker.js';
 import { mediaOf } from './hub/media.js';
 import { UtilityMenu, videoHeights } from './hub/menu.js';
 import {
@@ -1429,13 +1430,14 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
         logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}`);
         return error;
     };
-    let result = await download();
+    const useCookies = opts.useCookies !== false;
+    let result = await download({useCookies});
     if (result.status !== 0) {
         const failure = failureFor(result);
-        const staleCookies = !result.timedOut && staleMusicCookies(result);
+        const staleCookies = useCookies && !result.timedOut && staleMusicCookies(result);
         if (remaining() <= 1 || (!staleCookies && !failure.canRetryFormats)) throw failure;
         const unavailableFormat = failure.http === '403' ? failure.streamId : undefined;
-        result = await download({ useCookies: !staleCookies, checkFormats: true, unavailableFormat });
+        result = await download({ useCookies: useCookies && !staleCookies, checkFormats: true, unavailableFormat });
         if (result.status !== 0) throw failureFor(result);
     }
 
@@ -1468,6 +1470,19 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     }
     return { filePath, ext, size, metadata };
 };
+
+async function downloadSelectedAudio(url,output) {
+    try {
+        return await downloadYouTubeAudio(url,output);
+    } catch (error) {
+        if (error.reason !== 'rate_limited') throw error;
+        const videoId = new URL(url).searchParams.get('v');
+        if (!videoId) throw error;
+        const audio = await fetchWorkerAudio(env.AUDIO_WORKER_URL,env.AUDIO_WORKER_TOKEN,videoId,output);
+        if (!audio) throw error;
+        return audio;
+    }
+}
 
 const getYouTubeMeta = async (url, kind) => {
     const args = ['--dump-json'];
@@ -2698,6 +2713,16 @@ const PLAYLIST_LIMIT = 20;
 // The preserved music engine accepts forward-slash output paths on every OS.
 const musicOutputPath = (dir, name) => path.join(dir, 'tracks', name).replaceAll(path.sep, '/');
 
+export const audioWorkerDownload = {
+    setup: ensureYtDlp,
+    makeJob: newMusicJobDir,
+    cleanup: cleanupMusicJob,
+    download: (videoId,dir) => downloadYouTubeAudio(
+        `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,musicOutputPath(dir,'audio'),
+        {useCookies:false}
+    )
+};
+
 const sendAudio = async (ctx, filePath, ext, title, artist) => {
     const caption = [title, artist].filter(Boolean).join(' — ');
     await ctx.sock.sendMessage(ctx.chat, {
@@ -2804,7 +2829,7 @@ const handleAudio = async (ctx, input) => {
         if (source.kind === 'youtube') {
             selectedUrl = source.url;
             await ctx.reply('⏳ Downloading the selected track…');
-            result = await downloadYouTubeAudio(source.url, musicOutputPath(jobDir, 'audio'));
+            result = await downloadSelectedAudio(source.url, musicOutputPath(jobDir, 'audio'));
             title = result.metadata?.title || 'audio';
             artist = result.metadata?.uploader || result.metadata?.channel || '';
         } else {
