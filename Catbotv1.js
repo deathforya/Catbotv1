@@ -674,34 +674,68 @@ const makeMusicProgressLogger = (label = '') => {
 };
 
 function readMusicCookies() {
+    const encoded = env.YOUTUBE_COOKIES_BASE64;
+    const source = encoded === undefined ? 'file' : 'environment';
+    let bytes;
     try {
-        const content = fs.readFileSync(COOKIES_PATH,'utf8').replace(/^\uFEFF/,'').replace(/\r\n/g,'\n');
-        const [header,...lines] = content.split('\n');
-        const hasRows = lines.some(line=>line.replace(/^#HttpOnly_/,'').split('\t').length === 7);
-        if (!/^# (?:Netscape )?HTTP Cookie File\s*$/.test(header) || !hasRows) {
-            return {status:'invalid_format'};
+        if (source === 'environment') {
+            const base64 = encoded.replace(/\s/g,'');
+            bytes = Buffer.from(base64,'base64');
+            if (!base64 || bytes.toString('base64') !== base64) return {source,status:'invalid_base64'};
+        } else {
+            bytes = fs.readFileSync(COOKIES_PATH);
         }
-        return {status:'readable',content};
     } catch (error) {
-        return {status:error.code === 'ENOENT' ? 'missing' : 'unreadable'};
+        return {source,status:error.code === 'ENOENT' ? 'missing' : 'unreadable'};
     }
+    let content;
+    try { content = new TextDecoder('utf-8',{fatal:true}).decode(bytes).replace(/\r\n?/g,'\n'); }
+    catch { return {source,status:'invalid_utf8'}; }
+    const [header,...lines] = content.split('\n');
+    const rows = lines.map(line=>line.replace(/^#HttpOnly_/,''))
+        .filter(line=>line.trim() && !line.startsWith('#'));
+    const valid = rows.every(line=>{
+        const [domain,subdomains,cookiePath,secure,expires,name,...values] = line.split('\t');
+        return /^\.?[a-z\d-]+(?:\.[a-z\d-]+)+$/i.test(domain) &&
+            /^(?:TRUE|FALSE)$/.test(subdomains) && cookiePath?.startsWith('/') &&
+            /^(?:TRUE|FALSE)$/.test(secure) && /^\d+$/.test(expires) && Boolean(name) &&
+            values.length === 1;
+    });
+    if (!/^# (?:Netscape )?HTTP Cookie File[ \t]*$/.test(header) || !rows.length || !valid) {
+        return {source,status:'invalid_format'};
+    }
+    return {source,status:'readable',content:content.endsWith('\n') ? content : content+'\n'};
+}
+
+function youTubeInput(input) {
+    if (/^ytsearch\d+:/.test(input)) return true;
+    if (!URL.canParse(input)) return false;
+    const {protocol,hostname} = new URL(input);
+    return ['https:','http:'].includes(protocol) &&
+        /^(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be)$/.test(hostname);
 }
 
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
+    const isYouTube = youTubeInput(args.at(-1));
     const yargs = ['--js-runtimes', `node:${process.execPath}`,
-        '--socket-timeout', '8', '--retries', '1', '--fragment-retries', '1', '--extractor-retries', '1'];
+        '--socket-timeout', '8', '--retries', '1', '--fragment-retries', '1',
+        '--extractor-retries', isYouTube ? '0' : '1'];
+    if (isYouTube) yargs.push('--ignore-config');
     if (HAS_FFMPEG) yargs.push('--ffmpeg-location', path.resolve(FFMPEG_PATH));
     let cookiesStatus = 'disabled';
+    let cookiesSource = 'none';
     let cookieDir;
     const cleanupCookies = () => {
         if (!cookieDir) return;
         try { fs.rmSync(cookieDir,{recursive:true,force:true}); }
         catch { logger.warn('[music] could not remove temporary cookie file'); }
     };
-    if (useCookies && !args.includes('--flat-playlist')) {
+    // Flat searches and playlist listings do not fetch media. Keep them public.
+    if (isYouTube && useCookies && !args.includes('--flat-playlist')) {
         const cookies = readMusicCookies();
         cookiesStatus = cookies.status;
+        cookiesSource = cookies.source;
         if (cookiesStatus === 'readable') {
             try {
                 cookieDir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-cookies-'));
@@ -729,7 +763,7 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
         child = spawn(YTDLP_PATH, yargs, { windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
         cleanupCookies();
-        resolve({ status: null, stdout: '', stderr: String(e.message || e), signal: null, error: e, cookiesStatus });
+        resolve({ status: null, stdout: '', stderr: String(e.message || e), signal: null, error: e, cookiesStatus, cookiesSource });
         return;
     }
 
@@ -759,7 +793,7 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
         if (trackProgress) { flushProgress('out'); flushProgress('err'); }
         cleanupCookies();
         logger.debug(`[music] yt-dlp finished: status=${status} in ${Date.now() - started}ms`);
-        resolve({ status, stdout, stderr, signal, timedOut, error: error || null, cookiesStatus });
+        resolve({ status, stdout, stderr, signal, timedOut, error: error || null, cookiesStatus, cookiesSource });
     };
 
     const progBuf = { out: '', err: '' };
@@ -797,6 +831,16 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
 const staleMusicCookies = (result) => result.cookiesStatus === 'passed' &&
     /cookies? (?:are |is )?(?:no longer valid|expired|invalid)|could not (?:load|read).*cookies?|does not look like a Netscape format cookies file/i.test(result.stderr || '');
 
+const youTubeBotVerification = /confirm (?:you(?:'|’)re|you are) not a bot/i;
+const youTubeRateLimit = /HTTP (?:error )?429|too many requests/i;
+
+export async function checkConfiguredYouTubeSession() {
+    if (env.YOUTUBE_COOKIES_BASE64 === undefined && !env.COOKIES_PATH) return;
+    const {source,status} = readMusicCookies();
+    logger.info(`[music] configured YouTube cookie file: source=${source}; status=${status}`);
+    if (status === 'readable') await probeYouTubeSession();
+}
+
 async function probeYouTubeSession() {
     const dir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-probe-'));
     try {
@@ -812,7 +856,7 @@ async function probeYouTubeSession() {
         );
         const outcome = sampleDownloaded ? 'public_audio_downloaded' :
             result.status === 0 ? 'no_audio_file' : musicBackendError(result,'Public download test failed.').reason;
-        logger.info(`[music] YouTube session probe: file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}`);
+        logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}`);
     } finally {
         fs.rmSync(dir,{recursive:true,force:true});
     }
@@ -822,7 +866,8 @@ function musicBackendError(result, fallback) {
     const detail = result.stderr || result.error?.message || '';
     const terminalError = detail.split('\n').findLast(line=>line.startsWith('ERROR:')) || detail;
     const http = terminalError.match(/\bHTTP\s+(?:error\s+)?([45]\d\d)\b/i)?.[1];
-    const hostLimited = /confirm (?:you(?:'|’)re|you are) not a bot|HTTP (?:error )?429|too many requests/i.test(detail);
+    const botVerification = youTubeBotVerification.test(detail);
+    const rateLimited = youTubeRateLimit.test(detail);
     const runtimeMissing = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i.test(detail);
     const downloaderMissing = result.error?.code === 'ENOENT';
     const restricted = /age.restricted|confirm your age|private video|members.only|login required|sign in|not available in your country|copyright|DRM.protected/i.test(terminalError) || http === '401';
@@ -830,10 +875,13 @@ function musicBackendError(result, fallback) {
     const missingFormats = /requested format is not available|no (?:video|audio) formats|no suitable formats|only images are available/i.test(detail);
     const ioFailure = /permission denied|no space left|could not write|unable to open for writing/i.test(detail);
     const timeout = result.timedOut || /timed out/i.test(detail);
-    const providerUnavailable = hostLimited || runtimeMissing || downloaderMissing;
+    const streamId = result.stdout?.match(/^CATBOT_AUDIO_START:([\w.-]+)\r?$/m)?.[1];
+    const providerUnavailable = botVerification || rateLimited || (http === '403' && !streamId) ||
+        runtimeMissing || downloaderMissing;
     let message = fallback;
     let reason = 'extractor_error';
-    if (hostLimited) [reason,message] = ['rate_limited','YouTube is limiting downloads from this server. Try again later.'];
+    if (botVerification) [reason,message] = ['bot_verification','YouTube is asking this server to verify its sign-in.'];
+    else if (rateLimited) [reason,message] = ['rate_limited','YouTube is limiting downloads from this server. Try again later.'];
     else if (restricted) [reason,message] = ['restricted','YouTube has restricted access to this video.'];
     else if (unavailable) [reason,message] = ['unavailable','This video is unavailable from the server.'];
     else if (runtimeMissing) [reason,message] = ['challenge_failed','The server’s YouTube downloader could not read this video.'];
@@ -844,7 +892,6 @@ function musicBackendError(result, fallback) {
     else if (missingFormats) reason = 'no_formats';
     else if (result.signal) reason = 'process_terminated';
 
-    const streamId = result.stdout?.match(/^CATBOT_AUDIO_START:([\w.-]+)\r?$/m)?.[1];
     return Object.assign(new Error(message), {
         reason, providerUnavailable, streamId, http,
         canRetryFormats: !result.timedOut && !result.signal && !restricted && !unavailable &&
@@ -854,8 +901,7 @@ function musicBackendError(result, fallback) {
 
 const searchYouTube = async (query, maxResults = 5) => {
     const args = [`ytsearch${maxResults}:${query}`, '--dump-json', '--flat-playlist'];
-    let result = await runYtDlp(args, MUSIC_SEARCH_TIMEOUT);
-    if (result.status !== 0 && !result.timedOut && staleMusicCookies(result)) result = await runYtDlp(args, MUSIC_SEARCH_TIMEOUT, false);
+    const result = await runYtDlp(args, MUSIC_SEARCH_TIMEOUT);
     if (result.status !== 0) throw musicBackendError(result, 'YouTube search failed.');
     return (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
@@ -1486,13 +1532,13 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
 
     const failureFor = failed => {
         const error = musicBackendError(failed,'YouTube did not provide downloadable audio for this video.');
-        logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}; cookies=${failed.cookiesStatus}`);
+        logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}; cookies=${failed.cookiesStatus}; source=${failed.cookiesSource}`);
         return error;
     };
     let result = await download();
     if (result.status !== 0) {
         const failure = failureFor(result);
-        const staleCookies = !result.timedOut && staleMusicCookies(result);
+        const staleCookies = !result.timedOut && !failure.providerUnavailable && staleMusicCookies(result);
         if (remaining() <= 1 || (!staleCookies && !failure.canRetryFormats)) throw failure;
         const unavailableFormat = failure.http === '403' ? failure.streamId : undefined;
         result = await download({ useCookies: !staleCookies, checkFormats: true, unavailableFormat });
@@ -1533,9 +1579,13 @@ const getYouTubeMeta = async (url, kind) => {
     const args = ['--dump-json'];
     args.push(kind === 'playlist' ? '--flat-playlist' : '--no-playlist');
     args.push(url);
+    const fallback = 'Could not read YouTube metadata for that link.';
     let result = await runYtDlp(args, 60_000);
-    if (result.status !== 0 && staleMusicCookies(result)) result = await runYtDlp(args, 60_000, false);
-    if (result.status !== 0) throw musicBackendError(result, 'Could not read YouTube metadata for that link.');
+    if (result.status !== 0 && !result.timedOut && staleMusicCookies(result) &&
+        !musicBackendError(result, fallback).providerUnavailable) {
+        result = await runYtDlp(args, 60_000, false);
+    }
+    if (result.status !== 0) throw musicBackendError(result, fallback);
     const entries = (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
         .filter(e => e && e.id);
@@ -2881,7 +2931,7 @@ const handleAudio = async (ctx, input) => {
     } catch (e) {
         logger.warn(`[music] audio request failed: ${e.message}`);
         await ctx.react('❌');
-        const watch = selectedUrl && e.reason === 'rate_limited' ? `\nWatch the selected recording: ${selectedUrl}\nFor downloadable recordings, try Search open audio in Music & Downloads.` : '';
+        const watch = selectedUrl && ['bot_verification','rate_limited'].includes(e.reason) ? `\nWatch the selected recording: ${selectedUrl}\nFor downloadable recordings, try Search open audio in Music & Downloads.` : '';
         await ctx.reply(`❌ Music request failed: ${e.message}${watch}`);
     } finally {
         if (jobDir) cleanupMusicJob(jobDir);
@@ -4549,7 +4599,6 @@ async function main() {
     try { await cleanupOrphanedJobs(DATA_DIR, TMP_DIR); }
     catch (e) { logger.warn(`Could not clean orphaned job files: ${e.message}`); }
     ensureOwnerFromEnv(process.env.OWNER_NUMBER);
-    if (env.COOKIES_PATH) logger.info(`[music] configured YouTube cookie file: ${readMusicCookies().status}`);
 
     if (!HAS_YTDLP) {
         logger.info('yt-dlp not found — attempting automatic download');
@@ -4562,9 +4611,7 @@ async function main() {
 
     const hub = new Hub();
     await hub.boot();
-    if (env.COOKIES_PATH && readMusicCookies().status === 'readable') {
-        probeYouTubeSession().catch(()=>logger.warn('[music] YouTube session probe could not run'));
-    }
+    checkConfiguredYouTubeSession().catch(()=>logger.warn('[music] YouTube session probe could not run'));
 
     const server = await startWebServer(hub);
 

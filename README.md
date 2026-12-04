@@ -131,7 +131,8 @@ Open `http://localhost:3000`, pair a device, and send `Hi` to the bot. Send
 | `OWNER_NUMBER` | — | First owner, digits with country code |
 | `DATA_DIR` | `./store` | JSON storage and temp files |
 | `SESSION_DIR` | `./sessions` | Baileys auth state |
-| `COOKIES_PATH` | `store/cookies.txt` | Optional yt-dlp cookies |
+| `YOUTUBE_COOKIES_BASE64` | — | Optional Base64-encoded UTF-8 Netscape `cookies.txt` secret. Takes precedence over `COOKIES_PATH` when set. |
+| `COOKIES_PATH` | `store/cookies.txt` | Optional path to a Netscape cookie file. Also accepts a Render Secret File path. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `FFMPEG_PATH` | auto | FFmpeg binary override |
 | `YTDLP_PATH` | auto | yt-dlp binary override |
@@ -146,6 +147,13 @@ Open `http://localhost:3000`, pair a device, and send `Hi` to the bot. Send
 | `CATBOT_LOW_RESOURCE` | Enabled on Render | Use `1` for small self-hosted servers or `0` to use regular defaults. Shares one slot across downloads, media and file processing. |
 
 No `AI_API_KEY`, `GEMINI_API_KEY` or similar variable is read anywhere.
+
+Set `YOUTUBE_COOKIES_BASE64` in the host's secret settings if supplying the
+cookie file as a value. An invalid value is reported without falling back to
+the file path. For a mounted secret, leave that variable unset and configure
+`COOKIES_PATH` with the filename. Base64 is an encoding, so keep the encoded
+value out of Git, logs, and chat. Catbot uses YouTube cookies for public media
+downloads and keeps search and playlist listing requests unauthenticated.
 
 ## Project structure
 

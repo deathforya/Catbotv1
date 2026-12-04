@@ -14,8 +14,10 @@ import ffmpegStatic from 'ffmpeg-static';
 
 const root=fs.mkdtempSync(path.join(os.tmpdir(),'catbot-retained-'));
 process.env.DATA_DIR=root;
-process.env.PAIR_TOKEN='test-fixture';
-const {registry}=await import('../Catbotv1.js');
+process.env.YOUTUBE_COOKIES_BASE64='';
+process.env.COOKIES_PATH='';
+const {registry,checkConfiguredYouTubeSession}=await import('../Catbotv1.js');
+delete process.env.YOUTUBE_COOKIES_BASE64;
 after(()=>fs.rmSync(root,{recursive:true,force:true}));
 const ffmpeg=process.env.FFMPEG_PATH || ffmpegStatic;
 const audio=cp.execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','sine=frequency=440','-t','0.3','-f','mp3','pipe:1']);
@@ -62,6 +64,88 @@ test('open audio searches metadata and streams only the selected licensed origin
     assert.deepEqual(c.delivered.at(-1)?.bytes,audio);
     assert.match(c.replies.at(-1),/CC BY-SA 4\.0.*\nhttps:\/\/commons\.wikimedia\.org\/\?curid=1234/);
     assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
+});
+
+test('YouTube cookie probe validates and prioritizes environment input without logging secrets',async t=>{
+    const source=path.join(root,'cookies.txt');
+    const fileJar='# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tTEST_COOKIE\tfile-secret-fixture\n';
+    const envJar='\uFEFF# HTTP Cookie File\r\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tTEST_COOKIE\tenvironment-secret-fixture\r\n';
+    const expectedEnvJar=envJar.replace(/^\uFEFF/,'').replace(/\r\n/g,'\n');
+    const encode=value=>Buffer.from(value).toString('base64');
+    const logs=t.mock.method(console,'log',()=>{});
+    const jars=[], temporaryFiles=[];
+    let rejected=false, stalls=false;
+    const spawn=t.mock.method(cp,'spawn',(bin,args)=>{
+        if (bin==='taskkill') return new EventEmitter();
+        assert.equal(args[args.indexOf('--extractor-retries')+1],'0');
+        const cookieFile=args[args.indexOf('--cookies')+1];
+        assert.notEqual(cookieFile,source);
+        jars.push(fs.readFileSync(cookieFile,'utf8'));
+        temporaryFiles.push(cookieFile);
+        if (process.platform!=='win32') assert.equal(fs.statSync(cookieFile).mode & 0o777,0o600);
+        const child=new EventEmitter();
+        child.stdout=new PassThrough();
+        child.stderr=new PassThrough();
+        if (stalls) return child;
+        queueMicrotask(()=>{
+            child.stderr.write('[debug] [youtube] Found YouTube account cookies\n');
+            child.stderr.end('environment-secret-fixture\n');
+            if (!args.includes('--test')) child.stdout.write('CATBOT_TRACK:{"title":"Fixture"}\n');
+            child.stdout.end();
+            const success=!args.includes('--test') || !rejected;
+            if (success) fs.writeFileSync(args[args.indexOf('-o')+1].replace('%(ext)s','m4a'),'sample');
+            child.emit('close',success?0:1,null);
+        });
+        return child;
+    });
+    syncBuiltinESMExports();
+    try {
+        fs.writeFileSync(source,fileJar);
+        await checkConfiguredYouTubeSession();
+        assert.equal(jars.length,0);
+        for (const [value,status] of [
+            ['bad*base64','invalid_base64'],
+            [encode(Buffer.from([0xff,0xfe])),'invalid_utf8'],
+            [encode('# Netscape HTTP Cookie File\n.youtube.com\\tTRUE\n'),'invalid_format'],
+            [encode('# Netscape HTTP Cookie File\n# no rows\n'),'invalid_format']
+        ]) {
+            process.env.YOUTUBE_COOKIES_BASE64=value;
+            await checkConfiguredYouTubeSession();
+            assert.equal(jars.length,0);
+            assert.match(logs.mock.calls.at(-1).arguments.join(' '),new RegExp('source=environment; status='+status));
+        }
+        process.env.YOUTUBE_COOKIES_BASE64=encode(envJar);
+        await checkConfiguredYouTubeSession();
+        assert.deepEqual(jars,[expectedEnvJar]);
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/source=environment; file=passed; account_cookies=true; .*result=public_audio_downloaded/);
+        rejected=true;
+        await checkConfiguredYouTubeSession();
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=extractor_error/);
+        stalls=true;
+        t.mock.timers.enable({apis:['setTimeout']});
+        const stalledProbe=checkConfiguredYouTubeSession();
+        assert.ok(fs.existsSync(temporaryFiles.at(-1)));
+        t.mock.timers.tick(25_000);
+        t.mock.timers.tick(2_000);
+        await stalledProbe;
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=timeout/);
+        t.mock.timers.reset();
+        stalls=false;
+        delete process.env.YOUTUBE_COOKIES_BASE64;
+        const command=context();
+        command.argText='https://youtu.be/fixture0001';
+        await registry.resolve('play').run(command);
+        assert.deepEqual(jars,[expectedEnvJar,expectedEnvJar,expectedEnvJar,fileJar]);
+        assert.equal(command.delivered.at(-1)?.bytes.toString(),'sample');
+        assert.ok(temporaryFiles.every(file=>!fs.existsSync(file)));
+        assert.equal(fs.readFileSync(source,'utf8'),fileJar);
+        assert.doesNotMatch(logs.mock.calls.flatMap(call=>call.arguments).join('\n'),/secret-fixture/);
+    } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+        delete process.env.YOUTUBE_COOKIES_BASE64;
+        fs.rmSync(source,{force:true});
+    }
 });
 
 test('image and video stickers, sticker to PNG, and voice-note encoding',async t=>{
@@ -252,7 +336,10 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         assert.deepEqual(recovered.delivered.at(-1)?.bytes,audio);
 
         for (const [message,expected] of [
-            ["Sign in to confirm you're not a bot",/YouTube is limiting downloads/],
+            ["Sign in to confirm you're not a bot",/verify its sign-in/],
+            ["The provided YouTube account cookies are no longer valid.\nERROR: Sign in to confirm you're not a bot",/verify its sign-in/],
+            ['HTTP Error 429: Too Many Requests',/YouTube is limiting downloads/],
+            ['HTTP Error 403: Forbidden',/HTTP 403/],
             ['Sign in to confirm your age',/restricted access/]
         ]) {
             blocked=message;
