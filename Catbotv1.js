@@ -625,7 +625,7 @@ const makeMusicProgressLogger = (label = '') => {
 
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
-    const yargs = ['--no-warnings', '--js-runtimes', `node:${process.execPath}`,
+    const yargs = ['--js-runtimes', `node:${process.execPath}`,
         '--socket-timeout', '8', '--retries', '1', '--fragment-retries', '1', '--extractor-retries', '1'];
     if (HAS_FFMPEG) yargs.push('--ffmpeg-location', path.resolve(FFMPEG_PATH));
     if (useCookies && fs.existsSync(COOKIES_PATH)) yargs.push('--cookies', COOKIES_PATH);
@@ -671,7 +671,6 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
         clearTimeout(timer);
         if (trackProgress) { flushProgress('out'); flushProgress('err'); }
         logger.debug(`[music] yt-dlp finished: status=${status} in ${Date.now() - started}ms`);
-        if (status !== 0 && !timedOut && stderr) logger.debug(`[music] yt-dlp stderr: ${stderr.slice(-300)}`);
         resolve({ status, stdout, stderr, signal, timedOut, error: error || null });
     };
 
@@ -712,18 +711,36 @@ const staleMusicCookies = (result) => fs.existsSync(COOKIES_PATH) &&
 
 function musicBackendError(result, fallback) {
     const detail = result.stderr || result.error?.message || '';
+    const terminalError = detail.split('\n').findLast(line=>line.startsWith('ERROR:')) || detail;
+    const http = terminalError.match(/\bHTTP\s+(?:error\s+)?([45]\d\d)\b/i)?.[1];
     const hostLimited = /confirm (?:you(?:'|’)re|you are) not a bot|HTTP (?:error )?429|too many requests/i.test(detail);
     const runtimeMissing = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i.test(detail);
     const downloaderMissing = result.error?.code === 'ENOENT';
-    const restricted = /age.restricted|confirm your age|private video|members.only/i.test(detail);
-    const forbidden = /HTTP (?:error )?403|403 forbidden/i.test(detail);
-    const message = hostLimited ? 'YouTube is limiting downloads from this server. Try again later.' :
-        runtimeMissing ? 'The server’s YouTube downloader needs an update.' :
-        downloaderMissing ? 'The server’s music downloader is unavailable.' :
-        restricted ? 'YouTube has restricted access to this video.' :
-        forbidden ? 'The media provider refused this download (HTTP 403).' :
-        (result.timedOut || /timed out/i.test(detail)) ? 'This request timed out. Try again shortly.' : fallback;
-    return Object.assign(new Error(message), { providerUnavailable: hostLimited || runtimeMissing || downloaderMissing });
+    const restricted = /age.restricted|confirm your age|private video|members.only|login required|sign in|not available in your country|copyright|DRM.protected/i.test(terminalError) || http === '401';
+    const unavailable = /video (?:is )?(?:unavailable|removed|not available)|premieres? in|live event will begin/i.test(terminalError) || http === '404';
+    const missingFormats = /requested format is not available|no (?:video|audio) formats|no suitable formats|only images are available/i.test(detail);
+    const ioFailure = /permission denied|no space left|could not write|unable to open for writing/i.test(detail);
+    const timeout = result.timedOut || /timed out/i.test(detail);
+    const providerUnavailable = hostLimited || runtimeMissing || downloaderMissing;
+    let message = fallback;
+    let reason = 'extractor_error';
+    if (hostLimited) [reason,message] = ['rate_limited','YouTube is limiting downloads from this server. Try again later.'];
+    else if (restricted) [reason,message] = ['restricted','YouTube has restricted access to this video.'];
+    else if (unavailable) [reason,message] = ['unavailable','This video is unavailable from the server.'];
+    else if (runtimeMissing) [reason,message] = ['challenge_failed','The server’s YouTube downloader could not read this video.'];
+    else if (downloaderMissing) [reason,message] = ['missing_binary','The server’s music downloader is unavailable.'];
+    else if (ioFailure) [reason,message] = ['file_error','The server could not save the download.'];
+    else if (timeout) [reason,message] = ['timeout','This request timed out. Try again shortly.'];
+    else if (http) [reason,message] = ['http_error',`The media provider returned HTTP ${http}.`];
+    else if (missingFormats) reason = 'no_formats';
+    else if (result.signal) reason = 'process_terminated';
+
+    const streamId = result.stdout?.match(/^CATBOT_AUDIO_START:([\w.-]+)\r?$/m)?.[1];
+    return Object.assign(new Error(message), {
+        reason, providerUnavailable, streamId, http,
+        canRetryFormats: !result.timedOut && !result.signal && !restricted && !unavailable &&
+            !providerUnavailable && !ioFailure && (missingFormats || streamId || result.status === 1)
+    });
 }
 
 const searchYouTube = async (query, maxResults = 5) => {
@@ -1329,7 +1346,6 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     const base = rawBase.replace(/%/g, '');
     outPathNoExt = (dir === '.' ? '' : dir + '/') + base;
 
-    const selector = 'bestaudio/best[acodec!=none]';
     const metadataPrefix = 'CATBOT_TRACK:';
     const deadline = Date.now() + MUSIC_TRACK_TIMEOUT;
     const remaining = () => Math.max(1, deadline - Date.now());
@@ -1342,12 +1358,16 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
             }
         } catch { /* ignore */ }
     };
-    const download = async (useCookies = true) => {
+    const download = async ({ useCookies = true, checkFormats = false, unavailableFormat } = {}) => {
         clearPartial();
+        const filter = unavailableFormat ? `[format_id!=${unavailableFormat}]` : '';
         return runYtDlp([
             '--no-playlist',
             '--max-filesize', '55m',
-            '-f', selector,
+            '--abort-on-unavailable-fragments',
+            ...(checkFormats ? ['--check-formats'] : []),
+            '-f', `bestaudio${filter}/best[acodec!=none]${filter}`,
+            '--print', 'before_dl:CATBOT_AUDIO_START:%(format_id)s',
             '--print', `after_move:${metadataPrefix}%(.{title,uploader,channel,acodec})j`,
             '--no-simulate',
             '-o', outPathNoExt + '.%(ext)s',
@@ -1355,9 +1375,20 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
         ], remaining(), useCookies, onProgress);
     };
 
+    const failureFor = failed => {
+        const error = musicBackendError(failed,'YouTube did not provide downloadable audio for this video.');
+        logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}`);
+        return error;
+    };
     let result = await download();
-    if (result.status !== 0 && !result.timedOut && staleMusicCookies(result)) result = await download(false);
-    if (result.status !== 0) throw musicBackendError(result, 'YouTube did not provide downloadable audio for this video.');
+    if (result.status !== 0) {
+        const failure = failureFor(result);
+        const staleCookies = !result.timedOut && staleMusicCookies(result);
+        if (remaining() <= 1 || (!staleCookies && !failure.canRetryFormats)) throw failure;
+        const unavailableFormat = failure.http === '403' ? failure.streamId : undefined;
+        result = await download({ useCookies: !staleCookies, checkFormats: true, unavailableFormat });
+        if (result.status !== 0) throw failureFor(result);
+    }
 
     const metadataLine = result.stdout.split('\n').find(line => line.startsWith(metadataPrefix));
     let metadata;

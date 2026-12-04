@@ -77,7 +77,8 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         return new Response('<script id="serialized-server-data">'+JSON.stringify({data:[{data:{sections}}]})+'</script>');
     });
     const original=cp.spawn;
-    let blocked=false;
+    let blocked='';
+    let recoverableFailures=0;
     let downloadAttempts=0;
     let lookups=0;
     const stub=t.mock.method(cp,'spawn',(bin,args,opts)=>{
@@ -92,13 +93,26 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             else {
                 downloadAttempts++;
                 if (blocked) {
-                    child.stderr.end("ERROR: Sign in to confirm you're not a bot\n");
+                    child.stderr.end('ERROR: '+blocked+'\n');
                     child.stdout.end();child.emit('close',1,null);
                     return;
                 }
+                const template=args[args.indexOf('-o')+1];
+                if (args.at(-1).endsWith('fixture0003')) {
+                    const partial=template.replace('%(ext)s','webm.part');
+                    if (!args.includes('--check-formats')) {
+                        recoverableFailures++;
+                        fs.writeFileSync(partial,'partial audio');
+                        child.stdout.end('CATBOT_AUDIO_START:251\n');
+                        child.stderr.end('ERROR: unable to download video data: HTTP Error 403: Forbidden\n');
+                        child.emit('close',1,null);
+                        return;
+                    }
+                    assert.equal(fs.existsSync(partial),false);
+                }
                 const isVideo=args.includes('--merge-output-format');
                 const isMuxed=!isVideo && args.at(-1).endsWith('fixture0002');
-                const dest=args[args.indexOf('-o')+1].replace('%(ext)s',isVideo||isMuxed?'mp4':'mp3');
+                const dest=template.replace('%(ext)s',isVideo||isMuxed?'mp4':'mp3');
                 fs.writeFileSync(dest,isMuxed?muxed:isVideo?video:audio);
                 if (args.includes('--print')) {
                     child.stdout.write(isVideo ? 'CATBOT_VIDEO:'+JSON.stringify(title)+'\n' :
@@ -167,13 +181,29 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             const [bin,args]=call.arguments;
             return bin===ffmpeg && args.includes('-c:a') && args[args.indexOf('-c:a')+1]==='copy';
         }));
-        blocked=true;
-        for (const input of ['https://youtu.be/fixture0001','https://www.youtube.com/watch?v=fixture0001']) {
+        const recovered=context();
+        recovered.argText='https://youtu.be/fixture0003';
+        const beforeRecovery=downloadAttempts;
+        await registry.resolve('play').run(recovered);
+        assert.equal(recoverableFailures,1);
+        assert.equal(downloadAttempts-beforeRecovery,2);
+        const [initial,retry]=stub.mock.calls.slice(-2).map(({arguments:[,args]})=>args);
+        assert.equal(initial.at(-1),retry.at(-1));
+        assert.ok(retry.includes('--check-formats'));
+        assert.equal(retry[retry.indexOf('-f')+1],'bestaudio[format_id!=251]/best[acodec!=none][format_id!=251]');
+        assert.deepEqual(recovered.delivered.at(-1)?.bytes,audio);
+
+        for (const [message,expected] of [
+            ["Sign in to confirm you're not a bot",/YouTube is limiting downloads/],
+            ['Sign in to confirm your age',/restricted access/]
+        ]) {
+            blocked=message;
+            const input='https://youtu.be/fixture0001';
             const c=context();c.argText=input;c.args=[input];
             const attemptsBefore=downloadAttempts;
             await registry.resolve('play').run(c);
             assert.equal(downloadAttempts-attemptsBefore,1);
-            assert.match(c.replies.at(-1),/YouTube is limiting downloads/);
+            assert.match(c.replies.at(-1),expected);
             assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
         }
     }finally{stub.mock.restore();syncBuiltinESMExports();}
