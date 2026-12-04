@@ -798,16 +798,24 @@ const staleMusicCookies = (result) => result.cookiesStatus === 'passed' &&
     /cookies? (?:are |is )?(?:no longer valid|expired|invalid)|could not (?:load|read).*cookies?|does not look like a Netscape format cookies file/i.test(result.stderr || '');
 
 async function probeYouTubeSession() {
-    const result = await runYtDlp([
-        '--verbose','--simulate','--no-playlist','--check-formats',
-        '-f','bestaudio/best[acodec!=none]','--print','%(format_id)s',
-        'https://www.youtube.com/watch?v=YE7VzlLtp-4'
-    ],20_000);
-    const accountCookies = /\[debug\] \[youtube\] Found YouTube account cookies\b/i.test(result.stderr);
-    const outcome = staleMusicCookies(result) ? 'cookies_rejected' :
-        result.status === 0 && result.stdout.trim() ? 'public_stream_found' :
-        musicBackendError(result,'Public stream test failed.').reason;
-    logger.info(`[music] YouTube session probe: file=${result.cookiesStatus}; account_cookies=${accountCookies}; result=${outcome}`);
+    const dir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-probe-'));
+    try {
+        const result = await runYtDlp([
+            '--verbose','--test','--no-simulate','--no-playlist',
+            '-f','bestaudio/best[acodec!=none]','-o',path.join(dir,'sample.%(ext)s'),
+            'https://www.youtube.com/watch?v=YE7VzlLtp-4'
+        ],25_000);
+        const accountCookies = /\[debug\] \[youtube\] Found YouTube account cookies\b/i.test(result.stderr);
+        const cookiesRejected = staleMusicCookies(result);
+        const sampleDownloaded = result.status === 0 && fs.readdirSync(dir).some(name=>
+            name.startsWith('sample.') && !name.endsWith('.part') && fs.statSync(path.join(dir,name)).size > 0
+        );
+        const outcome = sampleDownloaded ? 'public_audio_downloaded' :
+            result.status === 0 ? 'no_audio_file' : musicBackendError(result,'Public download test failed.').reason;
+        logger.info(`[music] YouTube session probe: file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}`);
+    } finally {
+        fs.rmSync(dir,{recursive:true,force:true});
+    }
 }
 
 function musicBackendError(result, fallback) {
