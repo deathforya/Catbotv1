@@ -13,6 +13,21 @@ const nightly = spawnSync('./bin/yt-dlp', [
 ], { stdio:'inherit', timeout:30_000 });
 if (nightly.status !== 0) throw new Error('Could not install the official nightly for this test.');
 
+const check = spawnSync('./bin/yt-dlp', [
+    '--ignore-config', '--simulate', '--no-playlist', '--socket-timeout','8',
+    '--retries','0','--extractor-retries','0','--js-runtimes','node:' + process.execPath,
+    '-f','bestaudio/best[acodec!=none]', '--print','%(format_id)s',
+    'https://www.youtube.com/watch?v=YE7VzlLtp-4'
+], { encoding:'utf8',timeout:20_000 });
+const stderr = check.stderr || '';
+const botVerification = /confirm (?:you(?:'|’)re|you are) not a bot/i.test(stderr);
+const tooManyRequests = /HTTP (?:error )?429|too many requests/i.test(stderr);
+const forbidden = /HTTP (?:error )?403/i.test(stderr);
+const playable = check.status === 0 && !!check.stdout?.trim();
+console.log('[audio diagnostic] ' + JSON.stringify({
+    exit:check.status, botVerification, tooManyRequests, forbidden, playable
+}));
+
 const app = express();
 app.disable('x-powered-by');
 mountAudioWorker(app,{token,...audioWorkerDownload});
