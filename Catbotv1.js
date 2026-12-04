@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import fs from 'fs';
+import { tmpdir } from 'node:os';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
 import crypto from 'crypto';
@@ -672,12 +673,48 @@ const makeMusicProgressLogger = (label = '') => {
     };
 };
 
+function readMusicCookies() {
+    try {
+        const content = fs.readFileSync(COOKIES_PATH,'utf8').replace(/^\uFEFF/,'').replace(/\r\n/g,'\n');
+        const [header,...lines] = content.split('\n');
+        const hasRows = lines.some(line=>line.replace(/^#HttpOnly_/,'').split('\t').length === 7);
+        if (!/^# (?:Netscape )?HTTP Cookie File\s*$/.test(header) || !hasRows) {
+            return {status:'invalid_format'};
+        }
+        return {status:'readable',content};
+    } catch (error) {
+        return {status:error.code === 'ENOENT' ? 'missing' : 'unreadable'};
+    }
+}
+
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
     const yargs = ['--js-runtimes', `node:${process.execPath}`,
         '--socket-timeout', '8', '--retries', '1', '--fragment-retries', '1', '--extractor-retries', '1'];
     if (HAS_FFMPEG) yargs.push('--ffmpeg-location', path.resolve(FFMPEG_PATH));
-    if (useCookies && fs.existsSync(COOKIES_PATH)) yargs.push('--cookies', COOKIES_PATH);
+    let cookiesStatus = 'disabled';
+    let cookieDir;
+    const cleanupCookies = () => {
+        if (!cookieDir) return;
+        try { fs.rmSync(cookieDir,{recursive:true,force:true}); }
+        catch { logger.warn('[music] could not remove temporary cookie file'); }
+    };
+    if (useCookies && !args.includes('--flat-playlist')) {
+        const cookies = readMusicCookies();
+        cookiesStatus = cookies.status;
+        if (cookiesStatus === 'readable') {
+            try {
+                cookieDir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-cookies-'));
+                const cookieFile = path.join(cookieDir,'cookies.txt');
+                fs.writeFileSync(cookieFile,cookies.content,{mode:0o600,flag:'wx'});
+                yargs.push('--cookies',cookieFile,'--match-filters','availability=public & age_limit<18');
+                cookiesStatus = 'passed';
+            } catch {
+                cleanupCookies();
+                cookiesStatus = 'copy_failed';
+            }
+        }
+    }
     if (trackProgress) yargs.push('--progress', '--newline', '--progress-delta', '1', '--progress-template', YTPROG_TEMPLATE);
     yargs.push(...args);
 
@@ -691,7 +728,8 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
     try {
         child = spawn(YTDLP_PATH, yargs, { windowsHide: true, detached: !IS_WINDOWS, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (e) {
-        resolve({ status: null, stdout: '', stderr: String(e.message || e), signal: null, error: e });
+        cleanupCookies();
+        resolve({ status: null, stdout: '', stderr: String(e.message || e), signal: null, error: e, cookiesStatus });
         return;
     }
 
@@ -719,8 +757,9 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
         settled = true;
         clearTimeout(timer);
         if (trackProgress) { flushProgress('out'); flushProgress('err'); }
+        cleanupCookies();
         logger.debug(`[music] yt-dlp finished: status=${status} in ${Date.now() - started}ms`);
-        resolve({ status, stdout, stderr, signal, timedOut, error: error || null });
+        resolve({ status, stdout, stderr, signal, timedOut, error: error || null, cookiesStatus });
     };
 
     const progBuf = { out: '', err: '' };
@@ -755,8 +794,21 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
     child.on('close', (code, signal) => finish(code, signal, null));
 });
 
-const staleMusicCookies = (result) => fs.existsSync(COOKIES_PATH) &&
-    /cookies? (?:are |is )?(?:no longer valid|expired)|could not (?:load|read).*cookies?/i.test(result.stderr || '');
+const staleMusicCookies = (result) => result.cookiesStatus === 'passed' &&
+    /cookies? (?:are |is )?(?:no longer valid|expired|invalid)|could not (?:load|read).*cookies?|does not look like a Netscape format cookies file/i.test(result.stderr || '');
+
+async function probeYouTubeSession() {
+    const result = await runYtDlp([
+        '--verbose','--simulate','--no-playlist','--check-formats',
+        '-f','bestaudio/best[acodec!=none]','--print','%(format_id)s',
+        'https://www.youtube.com/watch?v=YE7VzlLtp-4'
+    ],20_000);
+    const accountCookies = /\[debug\] \[youtube\] Found YouTube account cookies\b/i.test(result.stderr);
+    const outcome = staleMusicCookies(result) ? 'cookies_rejected' :
+        result.status === 0 && result.stdout.trim() ? 'public_stream_found' :
+        musicBackendError(result,'Public stream test failed.').reason;
+    logger.info(`[music] YouTube session probe: file=${result.cookiesStatus}; account_cookies=${accountCookies}; result=${outcome}`);
+}
 
 function musicBackendError(result, fallback) {
     const detail = result.stderr || result.error?.message || '';
@@ -1426,7 +1478,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
 
     const failureFor = failed => {
         const error = musicBackendError(failed,'YouTube did not provide downloadable audio for this video.');
-        logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}`);
+        logger.warn(`[music] audio attempt failed: ${error.reason}; exit=${failed.status ?? 'none'}; stage=${error.streamId ? 'download' : 'extract'}; cookies=${failed.cookiesStatus}`);
         return error;
     };
     let result = await download();
@@ -4489,6 +4541,7 @@ async function main() {
     try { await cleanupOrphanedJobs(DATA_DIR, TMP_DIR); }
     catch (e) { logger.warn(`Could not clean orphaned job files: ${e.message}`); }
     ensureOwnerFromEnv(process.env.OWNER_NUMBER);
+    if (env.COOKIES_PATH) logger.info(`[music] configured YouTube cookie file: ${readMusicCookies().status}`);
 
     if (!HAS_YTDLP) {
         logger.info('yt-dlp not found — attempting automatic download');
@@ -4501,6 +4554,9 @@ async function main() {
 
     const hub = new Hub();
     await hub.boot();
+    if (env.COOKIES_PATH && readMusicCookies().status === 'readable') {
+        probeYouTubeSession().catch(()=>logger.warn('[music] YouTube session probe could not run'));
+    }
 
     const server = await startWebServer(hub);
 

@@ -117,6 +117,13 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
     let lookups=0;
     const stub=t.mock.method(cp,'spawn',(bin,args,opts)=>{
         if(!String(bin).includes('yt-dlp')) return original(bin,args,opts);
+        if (args.includes('--cookies')) {
+            const cookieFile=args[args.indexOf('--cookies')+1];
+            const contents=fs.readFileSync(cookieFile,'utf8');
+            assert.match(contents,/^# Netscape HTTP Cookie File\n/);
+            assert.doesNotMatch(contents,/\r/);
+            fs.appendFileSync(cookieFile,'# downloader can write its cookie jar\n');
+        }
         const child=new EventEmitter();
         child.stdout=new PassThrough(); child.stderr=new PassThrough();
         queueMicrotask(()=>{
@@ -167,6 +174,23 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         assert.equal(lookups,1);
         assert.equal(downloadAttempts,0);
         assert.equal(search.delivered.length,0);
+
+        const cookieSource=path.join(root,'cookies.txt');
+        const cookieContents='\uFEFF# Netscape HTTP Cookie File\r\n.youtube.com\tTRUE\t/\tTRUE\t0\tTEST_COOKIE\tsynthetic\r\n';
+        fs.writeFileSync(cookieSource,cookieContents);
+        const signed=context();
+        signed.argText='https://youtu.be/fixture0001';
+        await registry.resolve('play').run(signed);
+        const [,signedArgs]=stub.mock.calls.at(-1).arguments;
+        const cookieCopy=signedArgs[signedArgs.indexOf('--cookies')+1];
+        assert.ok(signedArgs.includes('--cookies'));
+        assert.equal(signedArgs[signedArgs.indexOf('--match-filters')+1],'availability=public & age_limit<18');
+        assert.notEqual(cookieCopy,cookieSource);
+        assert.equal(fs.existsSync(cookieCopy),false);
+        assert.equal(fs.readFileSync(cookieSource,'utf8'),cookieContents);
+        assert.deepEqual(signed.delivered.at(-1)?.bytes,audio);
+        fs.unlinkSync(cookieSource);
+        downloadAttempts=0;
 
         const videoChoice=context();
         videoChoice.argText='https://youtu.be/fixture0001';
