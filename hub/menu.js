@@ -4,6 +4,8 @@ import { categories, operations } from './catalog.js';
 
 const ttl = 10 * 60_000;
 const nav = [['BACK','Back'],['HOME','Main Menu'],['CANCEL','Cancel']];
+export const videoHeights = [360,480,720,1080];
+const videoRows = videoHeights.map(height=>['VIDEO_'+height,height+'p']);
 export function responseId(message) {
     const m = normalizeMessageContent(message) || {};
     if (m.interactiveResponseMessage) {
@@ -25,7 +27,7 @@ export async function sendList(ctx, body, rows) {
             description: body,
             buttonText: 'Choose',
             listType: proto.Message.ListMessage.ListType.SINGLE_SELECT,
-            sections: [{ title: 'Choose an option', rows: rows.map(([rowId, title]) => ({ rowId, title })) }]
+            sections: [{ title: 'Choose an option', rows: rows.map(([rowId, title, description]) => ({ rowId, title, description })) }]
         }
     }, { userJid: ctx.sock.user?.id || ctx.bot.self });
 
@@ -60,7 +62,7 @@ export class UtilityMenu {
     async show(ctx,s,body,rows) {
         const token = randomBytes(6).toString('hex');
         s.choices = new Map(rows.map(([id])=>['hub.'+token+'.'+id,id]));
-        const wire = rows.map(([id,title])=>['hub.'+token+'.'+id,title]);
+        const wire = rows.map(([id,...labels])=>['hub.'+token+'.'+id,...labels]);
         s.last = [body,wire];
         await (this.services.sendList || sendList)(ctx,body,wire);
     }
@@ -87,6 +89,27 @@ export class UtilityMenu {
         if (page) rows.push(['PREV','Previous options']);
         if ((page+1)*5 < items.length) rows.push(['NEXT','More options']);
         await this.show(ctx,s,categories[category],rows.concat(nav));
+    }
+    async showTrackResults(ctx,tracks) {
+        const s = this.fresh(ctx,'MUSIC');
+        s.phase = 'tracks';
+        s.tracks = new Map();
+        const rows = tracks.slice(0,6).map((track,index)=>{
+            const id = 'TRACK_'+index;
+            const title = track.title || 'Untitled track';
+            const artist = track.uploader || track.channel || '';
+            const description = [artist,title].filter(Boolean).join(' · ');
+            s.tracks.set(id,`https://www.youtube.com/watch?v=${encodeURIComponent(track.id)}`);
+            return [id,Array.from(title).slice(0,24).join(''),Array.from(description).slice(0,72).join('')];
+        });
+        s.trackRows = [...rows,['CMD_PLAY','Search again'],...nav];
+        await this.show(ctx,s,'Choose the song you want to download.',s.trackRows);
+    }
+    async showVideoQuality(ctx,url) {
+        const s = this.fresh(ctx,'MUSIC');
+        s.phase = 'videoQuality';
+        s.videoUrl = url;
+        await this.show(ctx,s,'Choose the maximum video resolution (50 MB limit).',[...videoRows,...nav]);
     }
     async handle(ctx,parsed,dispatch) {
         const key = this.key(ctx);
@@ -134,8 +157,23 @@ export class UtilityMenu {
         if (!id && !passwordInput && ctx.text.toLowerCase()==='list' && s.last) {
             await (this.services.sendList || sendList)(ctx,...s.last); return true;
         }
+        const trackUrl = s.tracks?.get(id);
+        if (trackUrl) {
+            await dispatch('play',trackUrl);
+            if (this.states.get(key) === s) {
+                s.until = Date.now()+ttl;
+                await this.show(ctx,s,'Choose another song or search again.',s.trackRows);
+            }
+            return true;
+        }
+        const quality = s.phase==='videoQuality' && videoRows.find(([rowId])=>rowId===id)?.[1];
+        if (quality) {
+            await dispatch('video',quality+' '+s.videoUrl);
+            if (this.states.get(key) === s) await this.showVideoQuality(ctx,s.videoUrl);
+            return true;
+        }
         if (id==='BACK' || id==='NEXT' || id==='PREV') {
-            if (id==='BACK' && !s.op) await this.home(ctx);
+            if (id==='BACK' && !s.op && !['tracks','videoQuality'].includes(s.phase)) await this.home(ctx);
             else await this.category(ctx,s.category,Math.max(0,s.page+(id==='NEXT'?1:id==='PREV'?-1:0)));
             return true;
         }

@@ -102,6 +102,40 @@ test('music provider inputs reach existing music and video commands unchanged',a
     m.clear();
 });
 
+test('song choices dispatch just the tapped track and reject taps from another sender',async()=>{
+    const c=context(),other=context(owner),m=setup(),calls=[];
+    const dispatch=async(name,input)=>calls.push([name,input]);
+    await m.showTrackResults(c,[
+        {id:'example0001',title:'First recording',uploader:'First artist'},
+        {id:'example0002',title:'Second recording',uploader:'Second artist'}
+    ]);
+    assert.match(c.rows[1][2],/Second artist/);
+    assert.deepEqual(calls,[]);
+    const rowId=c.rows[1][0];
+    other.raw={message:{listResponseMessage:{singleSelectReply:{selectedRowId:rowId}}}};
+    await m.handle(other,null,dispatch);
+    assert.match(other.replies.at(-1),/another participant/);
+    assert.deepEqual(calls,[]);
+    await select(m,c,'TRACK_1',dispatch);
+    assert.deepEqual(calls,[['play','https://www.youtube.com/watch?v=example0002']]);
+    assert.match(c.body,/Choose another song/);
+    m.clear();
+});
+
+test('video resolution choices dispatch just the selected resolution',async()=>{
+    const ctx=context(),m=setup(),calls=[];
+    const dispatch=async(name,input)=>calls.push([name,input]);
+    const url='https://youtu.be/example0001';
+    await m.showVideoQuality(ctx,url);
+    assert.deepEqual(ctx.rows.slice(0,4).map(([,title])=>title),['360p','480p','720p','1080p']);
+    assert.deepEqual(calls,[]);
+    await select(m,ctx,'VIDEO_720',dispatch);
+    assert.deepEqual(calls,[['video','720p '+url]]);
+    await select(m,ctx,'BACK',dispatch);
+    assert.ok(ctx.rows.some(([id])=>id.endsWith('.CMD_VIDEO')));
+    m.clear();
+});
+
 test('registry permissions and group management run through the original session pipeline',async()=>{
     const events=[],replies=[],bot=new Session('test',null,{getAll:()=>[],getOnline:()=>[]});
     bot.self='900@s.whatsapp.net';bot.online=true;

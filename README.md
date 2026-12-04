@@ -6,6 +6,12 @@ menu by sending `Hi`. Tap **Choose** to open the list, then tap an option.
 Send `list` to show the current menu again.
 Text commands still work internally and remain available for compatibility.
 
+In **Music & Downloads**, a song name opens a list of search results. Tap a
+track to download it. A direct YouTube link starts the audio download immediately.
+The bot selects the best available audio stream and preserves its encoding
+where WhatsApp supports it. **Download Video** lets you choose a maximum
+resolution of 360p, 480p, 720p or 1080p. Videos have a 50 MB limit.
+
 There is no AI, no cloud processing API, and no API key requirement. All file
 processing runs locally through a Python worker and FFmpeg.
 

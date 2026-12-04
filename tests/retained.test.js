@@ -60,6 +60,9 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
     const title='Summer Fixture',artist='Fixture Artist';
     const track={title,artists:[{name:artist}],subtitle:artist,duration:60000};
     const entry={id:'fixture0001',title,uploader:artist,duration:60};
+    const muxed=cp.execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=c=blue:s=64x64',
+        '-f','lavfi','-i','sine=frequency=440','-t','0.3','-c:v','libx264','-c:a','aac',
+        '-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1']);
     t.mock.method(globalThis,'fetch',async url=>{
         const host=new URL(url).hostname;
         if(host==='itunes.apple.com') return Response.json({results:[]});
@@ -94,9 +97,13 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
                     return;
                 }
                 const isVideo=args.includes('--merge-output-format');
-                const dest=args[args.indexOf('-o')+1].replace('%(ext)s',isVideo?'mp4':'mp3');
-                fs.writeFileSync(dest,isVideo?video:audio);
-                if (args.includes('--print')) child.stdout.write('CATBOT_TRACK:'+JSON.stringify(entry)+'\n');
+                const isMuxed=!isVideo && args.at(-1).endsWith('fixture0002');
+                const dest=args[args.indexOf('-o')+1].replace('%(ext)s',isVideo||isMuxed?'mp4':'mp3');
+                fs.writeFileSync(dest,isMuxed?muxed:isVideo?video:audio);
+                if (args.includes('--print')) {
+                    child.stdout.write(isVideo ? 'CATBOT_VIDEO:'+JSON.stringify(title)+'\n' :
+                        'CATBOT_TRACK:'+JSON.stringify(isMuxed?{...entry,acodec:'mp4a.40.2'}:entry)+'\n');
+                }
             }
             child.stdout.end();child.stderr.end();child.emit('close',0,null);
         });
@@ -104,14 +111,32 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
     });
     syncBuiltinESMExports();
     try{
+        const search=context();
+        search.argText=title;
+        search.bot.menu={showTrackResults:async(_ctx,tracks)=>{search.tracks=tracks;}};
+        await registry.resolve('play').run(search);
+        assert.deepEqual(search.tracks,[entry]);
+        assert.equal(lookups,1);
+        assert.equal(downloadAttempts,0);
+        assert.equal(search.delivered.length,0);
+
+        const videoChoice=context();
+        videoChoice.argText='https://youtu.be/fixture0001';
+        videoChoice.bot.menu={showVideoQuality:async(_ctx,url)=>{videoChoice.choice=url;}};
+        await registry.resolve('video').run(videoChoice);
+        assert.equal(videoChoice.choice,videoChoice.argText);
+        assert.equal(lookups,1);
+        assert.equal(downloadAttempts,0);
+
         for(const [cmd,input,kind] of [
-            ['play',title,'audio'],['play','https://youtu.be/fixture0001','audio'],['video','https://youtu.be/fixture0001','video'],
+            ['play','https://youtu.be/fixture0001','audio'],['video','720p https://youtu.be/fixture0001','video'],
             ['play','https://www.youtube.com/watch?v=fixture0001&list=RDfixture0001','audio'],
             ['play','https://open.spotify.com/track/example','audio'],['play','https://open.spotify.com/playlist/example','document'],
             ['play','https://music.apple.com/us/song/example/1','audio'],['play','https://music.apple.com/us/playlist/example/pl.1','document']
         ]){
             const c=context();c.argText=input;c.args=[input];
             const lookupsBefore=lookups;
+            const attemptsBefore=downloadAttempts;
             await registry.resolve(cmd).run(c);
             const sent=c.delivered.at(-1);
             assert.ok(sent?.body[kind],input+' '+c.replies.join(' '));
@@ -119,10 +144,31 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             else assert.deepEqual(sent.bytes,kind==='audio'?audio:video);
             if (cmd==='play' && kind==='audio') assert.ok(c.replies.some(reply=>reply.includes(title)));
             if (cmd==='play' && /youtu\.be|youtube\.com/.test(input)) assert.equal(lookups,lookupsBefore);
+            if (cmd==='video') {
+                const [,args]=stub.mock.calls.at(-1).arguments;
+                assert.equal(args[args.indexOf('-f')+1],'bestvideo[height<=720]+bestaudio/best[height<=720]');
+                assert.equal(lookups,lookupsBefore);
+                assert.equal(downloadAttempts-attemptsBefore,1);
+                assert.ok(sent.body.caption.includes(title));
+            }
+            if (cmd==='play' && input==='https://youtu.be/fixture0001') {
+                const [,args]=stub.mock.calls.at(-1).arguments;
+                assert.equal(args[args.indexOf('-f')+1],'bestaudio/best[acodec!=none]');
+            }
             assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
         }
+        const combined=context();
+        combined.argText='https://youtu.be/fixture0002';
+        const beforeMuxed=downloadAttempts;
+        await registry.resolve('play').run(combined);
+        assert.equal(downloadAttempts-beforeMuxed,1);
+        assert.equal(combined.delivered.at(-1)?.body.mimetype,'audio/mp4');
+        assert.ok(stub.mock.calls.some(call=>{
+            const [bin,args]=call.arguments;
+            return bin===ffmpeg && args.includes('-c:a') && args[args.indexOf('-c:a')+1]==='copy';
+        }));
         blocked=true;
-        for (const input of [title,'https://youtu.be/fixture0001']) {
+        for (const input of ['https://youtu.be/fixture0001','https://www.youtube.com/watch?v=fixture0001']) {
             const c=context();c.argText=input;c.args=[input];
             const attemptsBefore=downloadAttempts;
             await registry.resolve('play').run(c);
