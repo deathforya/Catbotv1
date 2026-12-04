@@ -7,7 +7,7 @@ import { Readable } from 'node:stream';
 import { createCanvas } from 'canvas';
 import { proto } from '@whiskeysockets/baileys';
 import { categories,operations } from '../hub/catalog.js';
-import { UtilityMenu,responseId,sendList } from '../hub/menu.js';
+import { UtilityMenu,responseId } from '../hub/menu.js';
 import { receiveFile,discardFiles,invokeWorker,runUtility,cleanupOrphanedJobs } from '../hub/jobs.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(),'catbot-tests-'));
@@ -61,15 +61,29 @@ test('all category pages stay within ten rows and navigation is sender-bound',as
     assert.equal(responseId({interactiveResponseMessage:{}}),'');
 });
 
-test('native and legacy messages serialize using the installed protocol',async()=>{
-    const ctx=context();
-    ctx.bot={self:owner,_trackSent(){}};
-    const messages=[];
-    ctx.sock={relayMessage:async(j,m)=>messages.push(proto.Message.decode(proto.Message.encode(m).finish()))};
-    await sendList(ctx,'Menu',[['one','First']]);
-    await sendList(ctx,'Menu',[['two','Second']],true);
-    assert.equal(JSON.parse(messages[0].interactiveMessage.nativeFlowMessage.buttons[0].buttonParamsJson).sections[0].rows[0].id,'one');
-    assert.equal(messages[1].listMessage.sections[0].rows[0].rowId,'two');
+test('the Choose button sends one tap-only list and accepts its selected row',async()=>{
+    const c=context(),other=context(owner),m=new UtilityMenu({discardFiles});
+    const relayed=[];
+    c.bot={self:target,_trackSent(){}};
+    c.sock={relayMessage:async(_chat,content,options)=>{
+        relayed.push({payload:proto.Message.decode(proto.Message.encode(content).finish()),options});
+    }};
+    await m.handle(c);
+    assert.equal(c.replies.length,0);
+    assert.equal(relayed.length,1);
+    const {payload,options}=relayed[0];
+    assert.equal(payload.listMessage.buttonText,'Choose');
+    assert.equal(payload.listMessage.listType,proto.Message.ListMessage.ListType.SINGLE_SELECT);
+    assert.deepEqual(options.additionalNodes,[{tag:'biz',attrs:{},content:[{tag:'list',attrs:{type:'product_list',v:'2'}}]}]);
+    const {rowId}=payload.listMessage.sections[0].rows.find(row=>row.title.includes('PDF & Documents'));
+    message(other,'#5');
+    assert.equal(await m.handle(other),false);
+    c.raw={message:{listResponseMessage:{singleSelectReply:{selectedRowId:rowId}}}};
+    c.text='';
+    await m.handle(c);
+    assert.equal(relayed[1].payload.listMessage.sections[0].rows[0].title,'PDF to Word');
+    assert.equal(c.replies.length,0);
+    m.clear();
 });
 
 test('music provider inputs reach existing music and video commands unchanged',async()=>{

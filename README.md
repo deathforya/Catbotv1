@@ -2,8 +2,8 @@
 
 Catbot is a button-driven WhatsApp utility bot built on
 [Baileys](https://github.com/WhiskeySockets/Baileys). Users open an interactive
-menu by sending `Hi`; every feature is reached through native WhatsApp list
-messages or buttons, with a legacy list-message fallback for older clients.
+menu by sending `Hi`. Tap **Choose** to open the list, then tap an option.
+Send `list` to show the current menu again.
 Text commands still work internally and remain available for compatibility.
 
 There is no AI, no cloud processing API, and no API key requirement. All file
