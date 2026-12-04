@@ -537,12 +537,12 @@ const detectMusicUrl = (input) => {
         const host = (url.hostname || '').replace(/^www\./, '');
         const pathName = url.pathname || '';
         if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
-            const list = url.searchParams.get('list');
-            if (list) return { platform: 'youtube', kind: 'playlist', id: list };
             const v = url.searchParams.get('v');
             if (v) return { platform: 'youtube', kind: 'track', id: v };
             const shortMatch = pathName.match(/^\/(shorts|embed|live)\/([A-Za-z0-9_-]{6,})/);
             if (shortMatch) return { platform: 'youtube', kind: 'track', id: shortMatch[2] };
+            const list = url.searchParams.get('list');
+            if (pathName === '/playlist' && list) return { platform: 'youtube', kind: 'playlist', id: list };
             return null;
         }
         if (host === 'youtu.be') {
@@ -622,9 +622,10 @@ const makeMusicProgressLogger = (label = '') => {
 
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
-    const yargs = ['--no-warnings', '--no-check-certificates'];
+    const yargs = ['--no-warnings', '--js-runtimes', `node:${process.execPath}`];
+    if (HAS_FFMPEG) yargs.push('--ffmpeg-location', path.resolve(FFMPEG_PATH));
     if (useCookies && fs.existsSync(COOKIES_PATH)) yargs.push('--cookies', COOKIES_PATH);
-    if (trackProgress) yargs.push('--newline', '--progress-delta', '1', '--progress-template', YTPROG_TEMPLATE);
+    if (trackProgress) yargs.push('--progress', '--newline', '--progress-delta', '1', '--progress-template', YTPROG_TEMPLATE);
     yargs.push(...args);
 
     const started = Date.now();
@@ -701,11 +702,28 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
     child.on('close', (code, signal) => finish(code, signal, null));
 });
 
+const staleMusicCookies = (result) => fs.existsSync(COOKIES_PATH) &&
+    /cookies? (?:are |is )?(?:no longer valid|expired)|could not (?:load|read).*cookies?/i.test(result.stderr || '');
+
+function musicBackendError(result, fallback) {
+    const detail = result.stderr || result.error?.message || '';
+    const hostLimited = /confirm (?:you(?:'|’)re|you are) not a bot|HTTP (?:error )?429|too many requests/i.test(detail);
+    const runtimeMissing = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i.test(detail);
+    const downloaderMissing = result.error?.code === 'ENOENT';
+    const restricted = /age.restricted|confirm your age|private video|members.only/i.test(detail);
+    const message = hostLimited ? 'YouTube is limiting downloads from this server. Try again later.' :
+        runtimeMissing ? 'The server’s YouTube downloader needs an update.' :
+        downloaderMissing ? 'The server’s music downloader is unavailable.' :
+        restricted ? 'YouTube has restricted access to this video.' :
+        /timed out/i.test(detail) ? 'The download timed out. Try again shortly.' : fallback;
+    return Object.assign(new Error(message), { providerUnavailable: hostLimited || runtimeMissing || downloaderMissing });
+}
+
 const searchYouTube = async (query, maxResults = 5) => {
-    const args = [`ytsearch${maxResults}:${query}`, '--js-runtimes', 'node', '--dump-json', '--flat-playlist', '--no-warnings'];
+    const args = [`ytsearch${maxResults}:${query}`, '--dump-json', '--flat-playlist'];
     let result = await runYtDlp(args, 30_000);
-    if (result.status !== 0) result = await runYtDlp(args, 30_000, false);
-    if (result.status !== 0 || !result.stdout) throw new Error('YouTube search failed');
+    if (result.status !== 0 && staleMusicCookies(result)) result = await runYtDlp(args, 30_000, false);
+    if (result.status !== 0) throw musicBackendError(result, 'YouTube search failed.');
     return (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
         .filter(e => e && e.id);
@@ -1201,6 +1219,7 @@ const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
             mergeMusicCandidates(pool, results || []);
         } catch (e) {
             stats.searchFailures++;
+            if (e.providerUnavailable) throw e;
             logger.debug(`[music] search failed for "${q}": ${e.message}`);
         }
         return true;
@@ -1266,6 +1285,7 @@ const resolveMusicTrack = async (track, outPathNoExt, opts = {}) => {
             } catch (e) {
                 cleanupMusicCandidate(outPathNoExt, attempts);
                 stats.downloadFallbacks++;
+                if (e.providerUnavailable) throw e;
                 trackWideFailure = /50mb|exceeds/i.test(String(e.message || ''));
                 logger.debug(`[music] candidate ${attempts} failed: ${e.message}`);
                 if (trackWideFailure) return null;
@@ -1302,8 +1322,8 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     const base = rawBase.replace(/%/g, '');
     outPathNoExt = (dir === '.' ? '' : dir + '/') + base;
 
-    const primarySelector = 'bestaudio[ext=m4a]/bestaudio[ext=opus]/bestaudio[ext=webm]/bestaudio[ext=ogg]/bestaudio[ext=mp3]/bestaudio';
-    const fallbackSelector = 'bestaudio';
+    const selector = 'bestaudio[ext=m4a]/bestaudio/best[acodec!=none]';
+    const metadataPrefix = 'CATBOT_TRACK:';
 
     const clearPartial = () => {
         try {
@@ -1313,22 +1333,22 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
             }
         } catch { /* ignore */ }
     };
-    const runWithSelector = async (selector, useCookies = true) => {
+    const download = async (useCookies = true) => {
         clearPartial();
         return runYtDlp([
-            '--js-runtimes', 'node',
             '--no-playlist',
             '--max-filesize', '55m',
             '-f', selector,
+            '--print', `after_move:${metadataPrefix}%(.{title,uploader,channel})j`,
+            '--no-simulate',
             '-o', outPathNoExt + '.%(ext)s',
             url
         ], MUSIC_DL_TIMEOUT, useCookies, onProgress);
     };
 
-    let result = await runWithSelector(primarySelector);
-    if (result.status !== 0) result = await runWithSelector(fallbackSelector);
-    if (result.status !== 0) result = await runWithSelector(fallbackSelector, false);
-    if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-150));
+    let result = await download();
+    if (result.status !== 0 && staleMusicCookies(result)) result = await download(false);
+    if (result.status !== 0) throw musicBackendError(result, 'YouTube did not provide downloadable audio for this video.');
 
     const found = fs.readdirSync(dir).find(f => f.startsWith(base + '.') && !/\.(part|ytdl)$/i.test(f));
     if (!found) throw new Error('audio file not found after download');
@@ -1336,7 +1356,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     let ext = found.slice(found.lastIndexOf('.')).toLowerCase();
     if (ext === '.webm') {
         const oggPath = outPathNoExt + '.ogg';
-        const r = await spawnFfmpeg({ args: ['-y', '-i', filePath, '-c:a', 'copy', oggPath], timeout: 60_000, maxBytes: 0 });
+        const r = await spawnFfmpeg({ args: ['-y', '-i', filePath, '-map', '0:a:0', '-c:a', 'copy', oggPath], timeout: 60_000, maxBytes: 0 });
         try { fs.unlinkSync(filePath); } catch { /* ignore */ }
         if (r.status === 0 && fs.existsSync(oggPath)) { filePath = oggPath; ext = '.ogg'; }
         else throw new Error('webm remux failed');
@@ -1353,16 +1373,19 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
         try { fs.unlinkSync(filePath); } catch { /* ignore */ }
         throw new Error(`track exceeds ${fmtSize(MUSIC_MAX_FILE)} limit`);
     }
-    return { filePath, ext, size };
+    const metadataLine = result.stdout.split('\n').find(line => line.startsWith(metadataPrefix));
+    let metadata;
+    try { if (metadataLine) metadata = JSON.parse(metadataLine.slice(metadataPrefix.length)); } catch { /* Optional metadata. */ }
+    return { filePath, ext, size, metadata };
 };
 
 const getYouTubeMeta = async (url, kind) => {
-    const args = ['--js-runtimes', 'node', '--dump-json', '--no-warnings'];
+    const args = ['--dump-json'];
     args.push(kind === 'playlist' ? '--flat-playlist' : '--no-playlist');
     args.push(url);
     let result = await runYtDlp(args, 60_000);
-    if (result.status !== 0) result = await runYtDlp(args, 60_000, false);
-    if (result.status !== 0) throw new Error((result.stderr || 'yt-dlp failed').slice(-200));
+    if (result.status !== 0 && staleMusicCookies(result)) result = await runYtDlp(args, 60_000, false);
+    if (result.status !== 0) throw musicBackendError(result, 'Could not read YouTube metadata for that link.');
     const entries = (result.stdout || '').split('\n').filter(l => l.trim())
         .map(l => { try { return JSON.parse(l); } catch { return null; } })
         .filter(e => e && e.id);
@@ -1657,7 +1680,6 @@ async function downloadVideo(url) {
     const base = path.join(jobDir, 'media');
 
     const args = [
-        '--js-runtimes', 'node',
         '--no-playlist',
         '--max-filesize', '50m',
         '-S', 'vcodec:h264,res:720,acodec:m4a',
@@ -1671,8 +1693,7 @@ async function downloadVideo(url) {
     const result = await runYtDlp(args, 120_000);
     if (result.status !== 0) {
         cleanupDir(jobDir);
-        const reason = String(result.stderr || '').replace(/\s+/g, ' ').slice(-160);
-        throw new Error(reason || 'download failed');
+        throw musicBackendError(result, 'The provider did not return a downloadable file.');
     }
 
     const file = fs.readdirSync(jobDir).find(name => name.startsWith('media.') && !name.endsWith('.part'));
@@ -2596,8 +2617,7 @@ const trackFromInput = async (input) => {
     if (det.kind === 'playlist') return { kind: 'playlist', det };
 
     if (det.platform === 'youtube') {
-        const meta = await getYouTubeMeta(input, 'track');
-        return { kind: 'youtube', url: input, meta };
+        return { kind: 'youtube', url: `https://www.youtube.com/watch?v=${encodeURIComponent(det.id)}` };
     }
     if (det.platform === 'spotify') {
         const meta = await getSpotifyMeta(input, det, 'track');
@@ -2633,6 +2653,7 @@ const handlePlaylist = async (ctx, input, det) => {
                 const result = await resolveMusicTrack(track, out);
                 files.push({ path: result.filePath, name: `${String(i + 1).padStart(2, '0')} ${sanitizeFile(track.title)}${result.ext}` });
             } catch (e) {
+                if (e.providerUnavailable) throw e;
                 await ctx.bot.send(ctx.chat, `⚠️ Skipped *${truncate(track.title, 40)}*: ${e.message}`);
             }
             if ((i + 1) % 5 === 0 && i + 1 < tracks.length) {
@@ -2658,24 +2679,24 @@ const handlePlaylist = async (ctx, input, det) => {
 };
 
 const handleAudio = async (ctx, input) => {
-    const source = await trackFromInput(input);
-    if (source.kind === 'playlist') {
-        await handlePlaylist(ctx, input, source.det);
-        return;
-    }
-
-    const jobDir = newMusicJobDir();
+    let jobDir;
     try {
+        const source = await trackFromInput(input);
+        if (source.kind === 'playlist') {
+            await handlePlaylist(ctx, input, source.det);
+            return;
+        }
+
+        jobDir = newMusicJobDir();
         await ctx.react('⏳');
         let result;
         let title;
         let artist;
 
         if (source.kind === 'youtube') {
-            title = source.meta.title || 'audio';
-            artist = source.meta.artist || '';
-            const out = musicOutputPath(jobDir, sanitizeFile(title));
-            result = await downloadYouTubeAudio(source.url, out);
+            result = await downloadYouTubeAudio(source.url, musicOutputPath(jobDir, 'audio'));
+            title = result.metadata?.title || 'audio';
+            artist = result.metadata?.uploader || result.metadata?.channel || '';
         } else {
             title = source.track.title || 'audio';
             artist = source.track.artist || '';
@@ -2691,7 +2712,7 @@ const handleAudio = async (ctx, input) => {
         await ctx.react('❌');
         await ctx.reply(`❌ Could not download that track: ${e.message}`);
     } finally {
-        cleanupMusicJob(jobDir);
+        if (jobDir) cleanupMusicJob(jobDir);
     }
 };
 

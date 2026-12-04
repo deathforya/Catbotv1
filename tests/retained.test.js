@@ -74,16 +74,29 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         return new Response('<script id="serialized-server-data">'+JSON.stringify({data:[{data:{sections}}]})+'</script>');
     });
     const original=cp.spawn;
+    let blocked=false;
+    let downloadAttempts=0;
+    let lookups=0;
     const stub=t.mock.method(cp,'spawn',(bin,args,opts)=>{
         if(!String(bin).includes('yt-dlp')) return original(bin,args,opts);
         const child=new EventEmitter();
         child.stdout=new PassThrough(); child.stderr=new PassThrough();
         queueMicrotask(()=>{
-            if(args.includes('--dump-json')) child.stdout.write(JSON.stringify(entry)+'\n');
+            if(args.includes('--dump-json')) {
+                lookups++;
+                child.stdout.write(JSON.stringify(entry)+'\n');
+            }
             else {
+                downloadAttempts++;
+                if (blocked) {
+                    child.stderr.end("ERROR: Sign in to confirm you're not a bot\n");
+                    child.stdout.end();child.emit('close',1,null);
+                    return;
+                }
                 const isVideo=args.includes('--merge-output-format');
                 const dest=args[args.indexOf('-o')+1].replace('%(ext)s',isVideo?'mp4':'mp3');
                 fs.writeFileSync(dest,isVideo?video:audio);
+                if (args.includes('--print')) child.stdout.write('CATBOT_TRACK:'+JSON.stringify(entry)+'\n');
             }
             child.stdout.end();child.stderr.end();child.emit('close',0,null);
         });
@@ -93,15 +106,28 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
     try{
         for(const [cmd,input,kind] of [
             ['play',title,'audio'],['play','https://youtu.be/fixture0001','audio'],['video','https://youtu.be/fixture0001','video'],
+            ['play','https://www.youtube.com/watch?v=fixture0001&list=RDfixture0001','audio'],
             ['play','https://open.spotify.com/track/example','audio'],['play','https://open.spotify.com/playlist/example','document'],
             ['play','https://music.apple.com/us/song/example/1','audio'],['play','https://music.apple.com/us/playlist/example/pl.1','document']
         ]){
             const c=context();c.argText=input;c.args=[input];
+            const lookupsBefore=lookups;
             await registry.resolve(cmd).run(c);
             const sent=c.delivered.at(-1);
             assert.ok(sent?.body[kind],input+' '+c.replies.join(' '));
             if(kind==='document') assert.equal(sent.bytes.toString('ascii',0,2),'PK');
             else assert.deepEqual(sent.bytes,kind==='audio'?audio:video);
+            if (cmd==='play' && kind==='audio') assert.ok(c.replies.some(reply=>reply.includes(title)));
+            if (cmd==='play' && /youtu\.be|youtube\.com/.test(input)) assert.equal(lookups,lookupsBefore);
+            assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
+        }
+        blocked=true;
+        for (const input of [title,'https://youtu.be/fixture0001']) {
+            const c=context();c.argText=input;c.args=[input];
+            const attemptsBefore=downloadAttempts;
+            await registry.resolve('play').run(c);
+            assert.equal(downloadAttempts-attemptsBefore,1);
+            assert.match(c.replies.at(-1),/YouTube is limiting downloads/);
             assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
         }
     }finally{stub.mock.restore();syncBuiltinESMExports();}
