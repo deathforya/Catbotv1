@@ -1360,7 +1360,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     };
     const download = async ({ useCookies = true, checkFormats = false, unavailableFormat } = {}) => {
         clearPartial();
-        const filter = unavailableFormat ? `[format_id!=${unavailableFormat}]` : '';
+        const filter = unavailableFormat ? `[format_id!='${unavailableFormat}']` : '';
         return runYtDlp([
             '--no-playlist',
             '--max-filesize', '55m',

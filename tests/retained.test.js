@@ -190,7 +190,7 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         const [initial,retry]=stub.mock.calls.slice(-2).map(({arguments:[,args]})=>args);
         assert.equal(initial.at(-1),retry.at(-1));
         assert.ok(retry.includes('--check-formats'));
-        assert.equal(retry[retry.indexOf('-f')+1],'bestaudio[format_id!=251]/best[acodec!=none][format_id!=251]');
+        assert.equal(retry[retry.indexOf('-f')+1],"bestaudio[format_id!='251']/best[acodec!=none][format_id!='251']");
         assert.deepEqual(recovered.delivered.at(-1)?.bytes,audio);
 
         for (const [message,expected] of [
