@@ -10,6 +10,7 @@ function command(category, name, title, prompt) {
 }
 for (const [name, title, prompt] of [
     ['play','Music or playlist','Send a song name, YouTube link, Spotify link or Apple Music link.'],
+    ['openaudio','Search open audio','Send a title or artist to find downloadable recordings on Wikimedia Commons.'],
     ['video','Download video','Send a search or YouTube video link.'], ['dl','Download from link','Send the media link.']
 ]) command('MUSIC', name, title, prompt);
 for (const [name, title, prompt] of [

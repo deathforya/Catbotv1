@@ -122,6 +122,18 @@ test('song choices dispatch just the tapped track and reject taps from another s
     m.clear();
 });
 
+test('open audio choices route to their own provider and repeat the same search action',async()=>{
+    const c=context(),m=setup(),calls=[];
+    const dispatch=async(name,input)=>calls.push([name,input]);
+    await m.showTrackResults(c,[{id:1234,title:'Recording',license:'CC BY-SA 4.0'}],'commons');
+    assert.match(c.rows[0][2],/CC BY-SA 4\.0/);
+    await select(m,c,'TRACK_0',dispatch);
+    assert.deepEqual(calls,[['openaudio','commons:1234']]);
+    await select(m,c,'CMD_OPENAUDIO',dispatch);
+    assert.match(c.body,/Wikimedia Commons/);
+    m.clear();
+});
+
 test('video resolution choices dispatch just the selected resolution',async()=>{
     const ctx=context(),m=setup(),calls=[];
     const dispatch=async(name,input)=>calls.push([name,input]);

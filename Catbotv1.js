@@ -534,6 +534,55 @@ const MUSIC_AUDIO_MIME = {
     '.wav': 'audio/wav'
 };
 
+const COMMONS_API = 'https://commons.wikimedia.org/w/api.php';
+const COMMONS_HEADERS = { 'User-Agent': 'Catbot/2.0 (https://github.com/deathforya/Catbotv1)' };
+const COMMONS_AUDIO_EXT = new Set(['.mp3','.m4a','.aac','.ogg','.opus','.oga','.wav','.flac']);
+
+async function commonsAudio(params) {
+    const query = new URLSearchParams({
+        action:'query', format:'json', formatversion:'2', prop:'imageinfo',
+        iiprop:'url|mime|size|extmetadata', iiextmetadatafilter:'LicenseShortName', ...params
+    });
+    const response = await musicFetch(`${COMMONS_API}?${query}`,{ headers:COMMONS_HEADERS });
+    const data = await response.json();
+    if (data.error) throw new Error('Wikimedia Commons audio is temporarily unavailable.');
+    const pages = data.query?.pages ?? [];
+    return pages.sort((a,b)=>(a.index ?? 0)-(b.index ?? 0)).flatMap(page=>{
+        const file = page.imageinfo?.[0];
+        if (!Number.isSafeInteger(page.pageid) || page.pageid <= 0 || !URL.canParse(file?.url) || !page.title?.startsWith('File:')) return [];
+        const url = new URL(file.url);
+        const ext = path.extname(url.pathname).toLowerCase();
+        const license = file.extmetadata?.LicenseShortName?.value || '';
+        if (url.origin !== 'https://upload.wikimedia.org' || !url.pathname.startsWith('/wikipedia/commons/') ||
+            !COMMONS_AUDIO_EXT.has(ext) || !/^(?:audio\/|application\/ogg$)/i.test(file.mime || '') ||
+            !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MUSIC_MAX_FILE ||
+            !/^(?:Public domain|CC0(?: 1\.0)?|CC BY(?:-SA)? \d\.\d)$/i.test(license)) return [];
+        url.search = '';
+        return [{
+            id:page.pageid, title:page.title.slice(5,-ext.length), ext, license, url, size:file.size,
+            source:`https://commons.wikimedia.org/?curid=${page.pageid}`
+        }];
+    });
+}
+
+async function downloadCommonsAudio(track,filePath) {
+    const response = await musicFetch(track.url, { headers:COMMONS_HEADERS,redirect:'error' });
+    const mime = response.headers.get('content-type') || '';
+    if (!response.body || !/^(?:audio\/|application\/ogg\b)/i.test(mime)) {
+        await response.body?.cancel();
+        throw new Error('Wikimedia Commons did not return an audio file.');
+    }
+    let bytes = 0;
+    await pipeline(response.body, async function* (chunks) {
+        for await (const chunk of chunks) {
+            bytes += chunk.length;
+            if (bytes > track.size) throw new Error('The audio exceeds its listed size.');
+            yield chunk;
+        }
+    }, fs.createWriteStream(filePath,{flags:'wx'}));
+    if (bytes !== track.size) throw new Error('Wikimedia Commons returned an incomplete audio file.');
+}
+
 const detectMusicUrl = (input) => {
     try {
         const url = new URL(input);
@@ -2730,6 +2779,7 @@ const handlePlaylist = async (ctx, input, det) => {
 
 const handleAudio = async (ctx, input) => {
     let jobDir;
+    let selectedUrl;
     try {
         const source = await trackFromInput(input);
         if (source.kind === 'lookup') {
@@ -2752,6 +2802,7 @@ const handleAudio = async (ctx, input) => {
         let artist;
 
         if (source.kind === 'youtube') {
+            selectedUrl = source.url;
             await ctx.reply('⏳ Downloading the selected track…');
             result = await downloadYouTubeAudio(source.url, musicOutputPath(jobDir, 'audio'));
             title = result.metadata?.title || 'audio';
@@ -2770,11 +2821,59 @@ const handleAudio = async (ctx, input) => {
     } catch (e) {
         logger.warn(`[music] audio request failed: ${e.message}`);
         await ctx.react('❌');
-        await ctx.reply(`❌ Music request failed: ${e.message}`);
+        const watch = selectedUrl && e.reason === 'rate_limited' ? `\nWatch the selected recording: ${selectedUrl}\nFor downloadable recordings, try Search open audio in Music & Downloads.` : '';
+        await ctx.reply(`❌ Music request failed: ${e.message}${watch}`);
     } finally {
         if (jobDir) cleanupMusicJob(jobDir);
     }
 };
+
+registry.register({
+    name: 'openaudio',
+    category: 'Downloader',
+    description: 'Find downloadable recordings from Wikimedia Commons',
+    run: async (ctx) => {
+        const input = ctx.argText.trim();
+        if (!input || input.length > 200) return ctx.reply('Send a song and artist name up to 200 characters.');
+        await withMediaSlot(ctx, async () => {
+            let jobDir;
+            try {
+                const pick = /^commons:(\d+)$/.exec(input);
+                if (!pick) {
+                    const tracks = await commonsAudio({
+                        generator:'search', gsrnamespace:'6', gsrlimit:'12',
+                        gsrsearch:`${input.replace(/["\\]/g,' ')} filetype:audio`
+                    });
+                    if (!tracks.length) return ctx.reply('No downloadable recordings found on Wikimedia Commons for that search.');
+                    await ctx.bot.menu.showTrackResults(ctx,tracks,'commons');
+                    return;
+                }
+                const [track] = await commonsAudio({pageids:pick[1]});
+                if (!track) return ctx.reply('This recording is no longer available to download.');
+                jobDir = newMusicJobDir();
+                const filePath = musicOutputPath(jobDir,'recording') + track.ext;
+                await downloadCommonsAudio(track,filePath);
+                const caption = `${track.title}\n${track.license} · Wikimedia Commons\n${track.source}`;
+                const filename = sanitizeFile(track.title) + track.ext;
+                if (['.mp3','.m4a','.aac','.wav'].includes(track.ext)) {
+                    await sendAudio(ctx,filePath,track.ext,track.title,'');
+                    await ctx.reply(`${track.license} · Wikimedia Commons\n${track.source}`);
+                } else {
+                    await ctx.sock.sendMessage(ctx.chat,{
+                        document:{url:filePath}, mimetype:track.ext === '.flac' ? 'audio/flac' : 'audio/ogg',
+                        fileName:filename, caption
+                    },{quoted:ctx.raw,mediaUploadTimeoutMs:MUSIC_UPLOAD_TIMEOUT});
+                }
+                await ctx.react('✅');
+            } catch (error) {
+                logger.warn(`[music] open audio request failed: ${error.name}`);
+                await ctx.reply('Could not download this recording from Wikimedia Commons. Try another result.');
+            } finally {
+                if (jobDir) cleanupMusicJob(jobDir);
+            }
+        });
+    }
+});
 
 const handleVideo = async (ctx, input, { height, offerQuality = true } = {}) => {
     const det = detectMusicUrl(input);

@@ -30,6 +30,40 @@ function context() {
         }},replies,delivered};
 }
 
+test('open audio searches metadata and streams only the selected licensed original',async t=>{
+    const source='https://upload.wikimedia.org/wikipedia/commons/1/12/Recording.mp3';
+    const page={
+        pageid:1234, index:1, title:'File:Recording.mp3',
+        imageinfo:[{url:source,size:audio.length,mime:'audio/mpeg',extmetadata:{LicenseShortName:{value:'CC BY-SA 4.0'}}}]
+    };
+    const blocked={...page,pageid:1235,imageinfo:[{...page.imageinfo[0],extmetadata:{}}]};
+    const requests=[];
+    t.mock.method(globalThis,'fetch',async url=>{
+        const request = new URL(url);
+        requests.push(request);
+        if (request.host === 'upload.wikimedia.org') return new Response(audio,{headers:{'content-type':'audio/mpeg'}});
+        assert.equal(request.host,'commons.wikimedia.org');
+        return Response.json({query:{pages:request.searchParams.has('pageids') ? [page] : [page,blocked]}});
+    });
+    const c=context();
+    c.bot.menu={showTrackResults:async(_ctx,tracks,provider)=>{
+        assert.equal(provider,'commons');
+        assert.deepEqual(tracks.map(track=>track.id),[1234]);
+    }};
+    c.argText='Recording';
+    await registry.resolve('openaudio').run(c);
+    assert.equal(requests.length,1);
+    assert.equal(c.delivered.length,0);
+
+    c.argText='commons:1234';
+    await registry.resolve('openaudio').run(c);
+    assert.equal(requests[1].searchParams.get('pageids'),'1234');
+    assert.equal(requests[2].href,source);
+    assert.deepEqual(c.delivered.at(-1)?.bytes,audio);
+    assert.match(c.replies.at(-1),/CC BY-SA 4\.0.*\nhttps:\/\/commons\.wikimedia\.org\/\?curid=1234/);
+    assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
+});
+
 test('image and video stickers, sticker to PNG, and voice-note encoding',async t=>{
     const c=context();
     async function media(kind,bytes,command) {

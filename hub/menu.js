@@ -90,20 +90,23 @@ export class UtilityMenu {
         if ((page+1)*5 < items.length) rows.push(['NEXT','More options']);
         await this.show(ctx,s,categories[category],rows.concat(nav));
     }
-    async showTrackResults(ctx,tracks) {
+    async showTrackResults(ctx,tracks,source='youtube') {
         const s = this.fresh(ctx,'MUSIC');
         s.phase = 'tracks';
+        const commons = source === 'commons';
+        s.trackCommand = commons ? 'openaudio' : 'play';
         s.tracks = new Map();
         const rows = tracks.slice(0,6).map((track,index)=>{
             const id = 'TRACK_'+index;
             const title = track.title || 'Untitled track';
-            const artist = track.uploader || track.channel || '';
+            const artist = commons ? track.license : track.uploader || track.channel || '';
             const description = [artist,title].filter(Boolean).join(' · ');
-            s.tracks.set(id,`https://www.youtube.com/watch?v=${encodeURIComponent(track.id)}`);
+            s.tracks.set(id,commons ? `commons:${track.id}` : `https://www.youtube.com/watch?v=${encodeURIComponent(track.id)}`);
             return [id,Array.from(title).slice(0,24).join(''),Array.from(description).slice(0,72).join('')];
         });
-        s.trackRows = [...rows,['CMD_PLAY','Search again'],...nav];
-        await this.show(ctx,s,'Choose the song you want to download.',s.trackRows);
+        s.trackRows = [...rows,[commons ? 'CMD_OPENAUDIO' : 'CMD_PLAY','Search again'],...nav];
+        const message = commons ? 'Choose a recording from Wikimedia Commons.' : 'Choose the song you want to download.';
+        await this.show(ctx,s,message,s.trackRows);
     }
     async showVideoQuality(ctx,url) {
         const s = this.fresh(ctx,'MUSIC');
@@ -157,9 +160,9 @@ export class UtilityMenu {
         if (!id && !passwordInput && ctx.text.toLowerCase()==='list' && s.last) {
             await (this.services.sendList || sendList)(ctx,...s.last); return true;
         }
-        const trackUrl = s.tracks?.get(id);
-        if (trackUrl) {
-            await dispatch('play',trackUrl);
+        const track = s.tracks?.get(id);
+        if (track) {
+            await dispatch(s.trackCommand,track);
             if (this.states.get(key) === s) {
                 s.until = Date.now()+ttl;
                 await this.show(ctx,s,'Choose another song or search again.',s.trackRows);
