@@ -852,6 +852,20 @@ function ytDlpHttpFailure(detail) {
     return {status:line?.match(status)?.[1], line:line || ''};
 }
 
+function youTubeResponseReason(stderr) {
+    // yt-dlp can surface YouTube's API error message as an alert. Log only labels.
+    const alerts = stderr.split('\n').filter(line=>/^(?:WARNING|ERROR): \[youtube\].*\bYouTube said:/i.test(line));
+    for (const alert of alerts.reverse()) {
+        if (youTubeBotVerification.test(alert)) return 'bot_verification';
+        if (/\b(?:IP address|network)\b.*\b(?:blocked|banned)\b/i.test(alert)) return 'network_blocked';
+        if (/\bAPI key\b/i.test(alert)) return 'api_key';
+        if (/\b(?:authentication credentials?|invalid credentials?|unauthenticated)\b/i.test(alert)) return 'authentication';
+        if (/\b(?:quota exceeded|too many requests|rate limit(?:ed| exceeded)?)\b/i.test(alert)) return 'rate_limited';
+        if (/\b(?:permission denied|does not have permission|access denied|forbidden)\b/i.test(alert)) return 'access_denied';
+    }
+    return alerts.length ? 'unclassified' : 'not_reported';
+}
+
 function summarizeYouTubeProbe(result) {
     const trace = `${result.stdout}\n${result.stderr}`;
     const {line} = ytDlpHttpFailure(result.stderr);
@@ -873,7 +887,8 @@ function summarizeYouTubeProbe(result) {
         nodeDetected: /^\[debug\] JS runtimes:.*\bnode[- ]\d/m.test(result.stderr) || /\[jsc:node\]/.test(trace),
         challengeStarted: /Solving JS challenges/i.test(trace),
         challengeFailed: youTubeChallengeFailure.test(result.stderr),
-        gvsPoTokenMissing: /formats require a GVS PO Token which was not provided/i.test(result.stderr)
+        gvsPoTokenMissing: /formats require a GVS PO Token which was not provided/i.test(result.stderr),
+        responseReason: youTubeResponseReason(result.stderr)
     };
 }
 
@@ -886,13 +901,14 @@ export async function checkConfiguredYouTubeSession() {
 
 async function probeYouTubeSession() {
     const dir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-probe-'));
+    // NASA's 59-second Artemis I overview keeps the complete audio test small.
+    const clip = 'https://www.youtube.com/watch?v=rrf8zhxd2rY';
     try {
-        // NASA's 59-second Artemis I overview keeps the complete audio test small.
         const result = await runYtDlp([
             '--verbose','--no-quiet','--no-simulate','--no-playlist','--max-filesize','3M',
             '--print','before_dl:CATBOT_AUDIO_START:%(format_id)s',
             '-f','bestaudio','-o',path.join(dir,'sample.%(ext)s'),
-            'https://www.youtube.com/watch?v=rrf8zhxd2rY'
+            clip
         ],25_000);
         const accountCookies = /\[debug\] \[youtube\] Found YouTube account cookies\b/i.test(result.stderr);
         const cookiesRejected = staleMusicCookies(result);
@@ -910,6 +926,19 @@ async function probeYouTubeSession() {
         else if (/Downloading webpage/i.test(trace)) stage = 'watch_page';
         const diagnostics = summarizeYouTubeProbe(result);
         logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}; stage=${stage}; http=${failure.http || 'none'}; bytes=${bytes}; diagnostics=${JSON.stringify(diagnostics)}`);
+        if (failure.http === '403' && result.cookiesStatus === 'passed' && !diagnostics.verification &&
+            ['youtube_api', 'player_api'].includes(diagnostics.httpPhase) &&
+            ['not_reported', 'unclassified', 'access_denied'].includes(diagnostics.responseReason)) {
+            // A metadata-only public control helps distinguish a signed-session failure from a wider rejection.
+            const control = await runYtDlp([
+                '--verbose', '--no-quiet', '--no-playlist', '--skip-download',
+                '--match-filters', PUBLIC_YOUTUBE_FILTER, '--print', 'CATBOT_PUBLIC_CONTROL:%(availability)s', clip
+            ],15_000,false);
+            const controlFailure = musicBackendError(control,'Public metadata check failed.');
+            const publicMetadata = control.status === 0 && /^CATBOT_PUBLIC_CONTROL:public\r?$/m.test(control.stdout);
+            const controlOutcome = publicMetadata ? 'public_metadata_read' : control.status === 0 ? 'no_public_metadata' : controlFailure.reason;
+            logger.info(`[music] YouTube public metadata control: result=${controlOutcome}; http=${controlFailure.http || 'none'}; diagnostics=${JSON.stringify(summarizeYouTubeProbe(control))}`);
+        }
     } finally {
         fs.rmSync(dir,{recursive:true,force:true});
     }

@@ -74,10 +74,24 @@ test('YouTube cookie probe validates and prioritizes environment input without l
     const encode=value=>Buffer.from(value).toString('base64');
     const logs=t.mock.method(console,'log',()=>{});
     const jars=[], temporaryFiles=[];
-    let rejected=false, stalls=false, networkError='';
+    let rejected=false, stalls=false, networkError='', metadataControls=0;
     const spawn=t.mock.method(cp,'spawn',(bin,args)=>{
         if (bin==='taskkill') return new EventEmitter();
         assert.equal(args[args.indexOf('--extractor-retries')+1],'0');
+        if (args.includes('--skip-download')) {
+            assert.ok(!args.includes('--cookies'));
+            assert.equal(args[args.indexOf('--match-filters')+1],'availability=public & age_limit<18');
+            metadataControls++;
+            const child=new EventEmitter();
+            child.stdout=new PassThrough();
+            child.stderr=new PassThrough();
+            queueMicrotask(()=>{
+                child.stdout.end('CATBOT_PUBLIC_CONTROL:public\n');
+                child.stderr.end();
+                child.emit('close',0,null);
+            });
+            return child;
+        }
         const cookieFile=args[args.indexOf('--cookies')+1];
         assert.notEqual(cookieFile,source);
         jars.push(fs.readFileSync(cookieFile,'utf8'));
@@ -136,37 +150,45 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=extractor_error/);
         stalls=true;
         t.mock.timers.enable({apis:['setTimeout']});
-        const stalledProbe=checkConfiguredYouTubeSession();
-        assert.ok(fs.existsSync(temporaryFiles.at(-1)));
-        await new Promise(resolve=>setImmediate(resolve));
-        t.mock.timers.tick(25_000);
-        t.mock.timers.tick(2_000);
-        await stalledProbe;
+        const expireProbe=async()=>{
+            const pending=checkConfiguredYouTubeSession();
+            assert.ok(fs.existsSync(temporaryFiles.at(-1)));
+            await new Promise(resolve=>setImmediate(resolve));
+            t.mock.timers.tick(25_000);
+            t.mock.timers.tick(2_000);
+            await pending;
+        };
+        await expireProbe();
         let summary=logs.mock.calls.at(-1).arguments.join(' ');
         assert.match(summary,/result=timeout; stage=player_api; http=none; bytes=0/);
         assert.match(summary,/"clients":\["tv_samsung","other"\],"httpPhase":"unknown","deadline":true/);
         assert.match(summary,/"nodeDetected":true/);
         assert.match(summary,/"gvsPoTokenMissing":true/);
         networkError='WARNING: [youtube] Download of abcd1234-main failed: HTTP Error 403: Forbidden';
-        const forbiddenProbe=checkConfiguredYouTubeSession();
-        await new Promise(resolve=>setImmediate(resolve));
-        t.mock.timers.tick(25_000);
-        t.mock.timers.tick(2_000);
-        await forbiddenProbe;
+        await expireProbe();
         summary=logs.mock.calls.at(-1).arguments.join(' ');
         assert.match(summary,/result=http_error; stage=player_api; http=403; bytes=0/);
         assert.match(summary,/"httpPhase":"player_script","deadline":true/);
+        const refusedApi='WARNING: [youtube] Unable to download API page: HTTP Error 403: Forbidden';
+        networkError='WARNING: [youtube] YouTube said: ERROR - Invalid authentication credentials: private-fixture\n'+refusedApi;
+        await expireProbe();
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/"responseReason":"authentication"/);
+        assert.equal(metadataControls,0);
+        networkError=refusedApi;
+        await expireProbe();
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/YouTube public metadata control: result=public_metadata_read; http=none/);
+        assert.equal(metadataControls,1);
         t.mock.timers.reset();
         stalls=false;
         delete process.env.YOUTUBE_COOKIES_BASE64;
         const command=context();
         command.argText='https://youtu.be/fixture0001';
         await registry.resolve('play').run(command);
-        assert.deepEqual(jars,[expectedEnvJar,expectedEnvJar,expectedEnvJar,expectedEnvJar,fileJar]);
+        assert.deepEqual(jars,[...Array(6).fill(expectedEnvJar),fileJar]);
         assert.equal(command.delivered.at(-1)?.bytes.toString(),'sample');
         assert.ok(temporaryFiles.every(file=>!fs.existsSync(file)));
         assert.equal(fs.readFileSync(source,'utf8'),fileJar);
-        assert.doesNotMatch(logs.mock.calls.flatMap(call=>call.arguments).join('\n'),/secret-fixture|secret fixture|abcd1234-main/);
+        assert.doesNotMatch(logs.mock.calls.flatMap(call=>call.arguments).join('\n'),/secret-fixture|secret fixture|private-fixture|abcd1234-main/);
     } finally {
         spawn.mock.restore();
         syncBuiltinESMExports();
