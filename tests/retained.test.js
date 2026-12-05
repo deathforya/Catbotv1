@@ -86,13 +86,21 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         const child=new EventEmitter();
         child.stdout=new PassThrough();
         child.stderr=new PassThrough();
-        if (stalls) return child;
+        const probing=args.includes('--verbose');
+        if (probing) {
+            assert.ok(!args.includes('--test'));
+            assert.equal(args[args.indexOf('--max-filesize')+1],'3M');
+        }
+        if (stalls) {
+            child.stdout.write('[youtube] fixture0001: Downloading webpage\n');
+            return child;
+        }
         queueMicrotask(()=>{
             child.stderr.write('[debug] [youtube] Found YouTube account cookies\n');
             child.stderr.end('environment-secret-fixture\n');
-            if (!args.includes('--test')) child.stdout.write('CATBOT_TRACK:{"title":"Fixture"}\n');
+            if (!probing) child.stdout.write('CATBOT_TRACK:{"title":"Fixture"}\n');
             child.stdout.end();
-            const success=!args.includes('--test') || !rejected;
+            const success=!probing || !rejected;
             if (success) fs.writeFileSync(args[args.indexOf('-o')+1].replace('%(ext)s','m4a'),'sample');
             child.emit('close',success?0:1,null);
         });
@@ -117,7 +125,7 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         process.env.YOUTUBE_COOKIES_BASE64=encode(envJar);
         await checkConfiguredYouTubeSession();
         assert.deepEqual(jars,[expectedEnvJar]);
-        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/source=environment; file=passed; account_cookies=true; .*result=public_audio_downloaded/);
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/source=environment; file=passed; account_cookies=true; .*result=public_audio_downloaded; stage=download; http=none; bytes=6/);
         rejected=true;
         await checkConfiguredYouTubeSession();
         assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=extractor_error/);
@@ -125,10 +133,11 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         t.mock.timers.enable({apis:['setTimeout']});
         const stalledProbe=checkConfiguredYouTubeSession();
         assert.ok(fs.existsSync(temporaryFiles.at(-1)));
+        await new Promise(resolve=>setImmediate(resolve));
         t.mock.timers.tick(25_000);
         t.mock.timers.tick(2_000);
         await stalledProbe;
-        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=timeout/);
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=timeout; stage=watch_page; http=none; bytes=0/);
         t.mock.timers.reset();
         stalls=false;
         delete process.env.YOUTUBE_COOKIES_BASE64;
@@ -340,6 +349,7 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             ["The provided YouTube account cookies are no longer valid.\nERROR: Sign in to confirm you're not a bot",/verify its sign-in/],
             ['HTTP Error 429: Too Many Requests',/YouTube is limiting downloads/],
             ['HTTP Error 403: Forbidden',/HTTP 403/],
+            ['Unable to download API page: The read operation timed out',/timed out/],
             ['Sign in to confirm your age',/restricted access/]
         ]) {
             blocked=message;

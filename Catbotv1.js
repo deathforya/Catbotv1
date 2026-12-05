@@ -844,19 +844,28 @@ export async function checkConfiguredYouTubeSession() {
 async function probeYouTubeSession() {
     const dir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-probe-'));
     try {
+        // NASA's 59-second Artemis I overview keeps the complete audio test small.
         const result = await runYtDlp([
-            '--verbose','--test','--no-simulate','--no-playlist',
-            '-f','bestaudio/best[acodec!=none]','-o',path.join(dir,'sample.%(ext)s'),
-            'https://www.youtube.com/watch?v=YE7VzlLtp-4'
+            '--verbose','--no-quiet','--no-simulate','--no-playlist','--max-filesize','3M',
+            '--print','before_dl:CATBOT_AUDIO_START:%(format_id)s',
+            '-f','bestaudio','-o',path.join(dir,'sample.%(ext)s'),
+            'https://www.youtube.com/watch?v=rrf8zhxd2rY'
         ],25_000);
         const accountCookies = /\[debug\] \[youtube\] Found YouTube account cookies\b/i.test(result.stderr);
         const cookiesRejected = staleMusicCookies(result);
-        const sampleDownloaded = result.status === 0 && fs.readdirSync(dir).some(name=>
-            name.startsWith('sample.') && !name.endsWith('.part') && fs.statSync(path.join(dir,name)).size > 0
-        );
-        const outcome = sampleDownloaded ? 'public_audio_downloaded' :
-            result.status === 0 ? 'no_audio_file' : musicBackendError(result,'Public download test failed.').reason;
-        logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}`);
+        const sample = result.status === 0 && fs.readdirSync(dir).find(name=>
+            name.startsWith('sample.') && !/\.(?:part|ytdl)$/i.test(name));
+        const bytes = sample ? fs.statSync(path.join(dir,sample)).size : 0;
+        const failure = musicBackendError(result,'Public download test failed.');
+        const outcome = bytes > 0 ? 'public_audio_downloaded' : result.status === 0 ? 'no_audio_file' : failure.reason;
+        const trace = `${result.stdout}\n${result.stderr}`;
+        let stage = 'starting';
+        if (bytes > 0 || /\[download\] Destination:/.test(trace)) stage = 'download';
+        else if (failure.streamId) stage = 'format_selected';
+        else if (/Solving JS challenges|Downloading player [a-f0-9]{8}\b/i.test(trace)) stage = 'player_javascript';
+        else if (/Downloading .*player API JSON/i.test(trace)) stage = 'player_api';
+        else if (/Downloading webpage/i.test(trace)) stage = 'watch_page';
+        logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}; stage=${stage}; http=${failure.http || 'none'}; bytes=${bytes}`);
     } finally {
         fs.rmSync(dir,{recursive:true,force:true});
     }
@@ -893,8 +902,8 @@ function musicBackendError(result, fallback) {
     else if (result.signal) reason = 'process_terminated';
 
     return Object.assign(new Error(message), {
-        reason, providerUnavailable, streamId, http,
-        canRetryFormats: !result.timedOut && !result.signal && !restricted && !unavailable &&
+        reason, providerUnavailable, streamId, http, timedOut: timeout,
+        canRetryFormats: !timeout && !result.signal && !restricted && !unavailable &&
             !providerUnavailable && !ioFailure && (missingFormats || streamId || result.status === 1)
     });
 }
@@ -1538,7 +1547,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     let result = await download();
     if (result.status !== 0) {
         const failure = failureFor(result);
-        const staleCookies = !result.timedOut && !failure.providerUnavailable && staleMusicCookies(result);
+        const staleCookies = !failure.timedOut && !failure.providerUnavailable && staleMusicCookies(result);
         if (remaining() <= 1 || (!staleCookies && !failure.canRetryFormats)) throw failure;
         const unavailableFormat = failure.http === '403' ? failure.streamId : undefined;
         result = await download({ useCookies: !staleCookies, checkFormats: true, unavailableFormat });
@@ -1581,9 +1590,9 @@ const getYouTubeMeta = async (url, kind) => {
     args.push(url);
     const fallback = 'Could not read YouTube metadata for that link.';
     let result = await runYtDlp(args, 60_000);
-    if (result.status !== 0 && !result.timedOut && staleMusicCookies(result) &&
-        !musicBackendError(result, fallback).providerUnavailable) {
-        result = await runYtDlp(args, 60_000, false);
+    if (result.status !== 0 && staleMusicCookies(result)) {
+        const failure = musicBackendError(result, fallback);
+        if (!failure.timedOut && !failure.providerUnavailable) result = await runYtDlp(args, 60_000, false);
     }
     if (result.status !== 0) throw musicBackendError(result, fallback);
     const entries = (result.stdout || '').split('\n').filter(l => l.trim())
