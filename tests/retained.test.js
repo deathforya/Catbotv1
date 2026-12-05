@@ -74,7 +74,7 @@ test('YouTube cookie probe validates and prioritizes environment input without l
     const encode=value=>Buffer.from(value).toString('base64');
     const logs=t.mock.method(console,'log',()=>{});
     const jars=[], temporaryFiles=[];
-    let rejected=false, stalls=false;
+    let rejected=false, stalls=false, networkError='';
     const spawn=t.mock.method(cp,'spawn',(bin,args)=>{
         if (bin==='taskkill') return new EventEmitter();
         assert.equal(args[args.indexOf('--extractor-retries')+1],'0');
@@ -93,6 +93,11 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         }
         if (stalls) {
             child.stdout.write('[youtube] fixture0001: Downloading webpage\n');
+            child.stdout.write('[youtube] fixture0001: Downloading tv samsung player API JSON\n');
+            child.stdout.write('[youtube] fixture0001: Downloading secret fixture player API JSON\n');
+            child.stderr.write('[debug] JS runtimes: node-26.14.0\n');
+            child.stderr.write('WARNING: formats require a GVS PO Token which was not provided; they may yield HTTP Error 403.\n');
+            if (networkError) child.stderr.write(networkError+'\n');
             return child;
         }
         queueMicrotask(()=>{
@@ -137,18 +142,31 @@ test('YouTube cookie probe validates and prioritizes environment input without l
         t.mock.timers.tick(25_000);
         t.mock.timers.tick(2_000);
         await stalledProbe;
-        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/result=timeout; stage=watch_page; http=none; bytes=0/);
+        let summary=logs.mock.calls.at(-1).arguments.join(' ');
+        assert.match(summary,/result=timeout; stage=player_api; http=none; bytes=0/);
+        assert.match(summary,/"clients":\["tv_samsung","other"\],"httpPhase":"unknown","deadline":true/);
+        assert.match(summary,/"nodeDetected":true/);
+        assert.match(summary,/"gvsPoTokenMissing":true/);
+        networkError='WARNING: [youtube] Download of abcd1234-main failed: HTTP Error 403: Forbidden';
+        const forbiddenProbe=checkConfiguredYouTubeSession();
+        await new Promise(resolve=>setImmediate(resolve));
+        t.mock.timers.tick(25_000);
+        t.mock.timers.tick(2_000);
+        await forbiddenProbe;
+        summary=logs.mock.calls.at(-1).arguments.join(' ');
+        assert.match(summary,/result=http_error; stage=player_api; http=403; bytes=0/);
+        assert.match(summary,/"httpPhase":"player_script","deadline":true/);
         t.mock.timers.reset();
         stalls=false;
         delete process.env.YOUTUBE_COOKIES_BASE64;
         const command=context();
         command.argText='https://youtu.be/fixture0001';
         await registry.resolve('play').run(command);
-        assert.deepEqual(jars,[expectedEnvJar,expectedEnvJar,expectedEnvJar,fileJar]);
+        assert.deepEqual(jars,[expectedEnvJar,expectedEnvJar,expectedEnvJar,expectedEnvJar,fileJar]);
         assert.equal(command.delivered.at(-1)?.bytes.toString(),'sample');
         assert.ok(temporaryFiles.every(file=>!fs.existsSync(file)));
         assert.equal(fs.readFileSync(source,'utf8'),fileJar);
-        assert.doesNotMatch(logs.mock.calls.flatMap(call=>call.arguments).join('\n'),/secret-fixture/);
+        assert.doesNotMatch(logs.mock.calls.flatMap(call=>call.arguments).join('\n'),/secret-fixture|secret fixture|abcd1234-main/);
     } finally {
         spawn.mock.restore();
         syncBuiltinESMExports();
@@ -205,6 +223,7 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
     });
     const original=cp.spawn;
     let blocked='';
+    let signedFailure='';
     let recoverableFailures=0;
     let downloadAttempts=0;
     let lookups=0;
@@ -226,8 +245,9 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             }
             else {
                 downloadAttempts++;
-                if (blocked) {
-                    child.stderr.end('ERROR: '+blocked+'\n');
+                const failure=blocked || (args.includes('--cookies') && signedFailure);
+                if (failure) {
+                    child.stderr.end('ERROR: '+failure+'\n');
                     child.stdout.end();child.emit('close',1,null);
                     return;
                 }
@@ -344,6 +364,23 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         assert.equal(retry[retry.indexOf('-f')+1],"bestaudio[format_id!='251']/best[acodec!=none][format_id!='251']");
         assert.deepEqual(recovered.delivered.at(-1)?.bytes,audio);
 
+        fs.writeFileSync(cookieSource,cookieContents);
+        signedFailure='Unable to download API page: The read operation timed out';
+        const anonymousRetry=context();
+        anonymousRetry.argText='https://youtu.be/fixture0001';
+        const beforeAnonymousRetry=downloadAttempts;
+        await registry.resolve('play').run(anonymousRetry);
+        assert.equal(downloadAttempts-beforeAnonymousRetry,2);
+        const [signedAttempt,anonymousAttempt]=stub.mock.calls.slice(-2).map(call=>call.arguments[1]);
+        assert.equal(signedAttempt.at(-1),anonymousAttempt.at(-1));
+        assert.ok(signedAttempt.includes('--cookies'));
+        assert.ok(!anonymousAttempt.includes('--cookies') && !anonymousAttempt.includes('--check-formats'));
+        assert.equal(anonymousAttempt[anonymousAttempt.indexOf('--match-filters')+1],'availability=public & age_limit<18');
+        assert.deepEqual(anonymousRetry.delivered.at(-1)?.bytes,audio);
+        assert.equal(fs.existsSync(signedAttempt[signedAttempt.indexOf('--cookies')+1]),false);
+        fs.unlinkSync(cookieSource);
+        signedFailure='';
+
         for (const [message,expected] of [
             ["Sign in to confirm you're not a bot",/verify its sign-in/],
             ["The provided YouTube account cookies are no longer valid.\nERROR: Sign in to confirm you're not a bot",/verify its sign-in/],
@@ -353,6 +390,7 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             ['Sign in to confirm your age',/restricted access/]
         ]) {
             blocked=message;
+            if (!message.includes('timed out')) fs.writeFileSync(cookieSource,cookieContents);
             const input='https://youtu.be/fixture0001';
             const c=context();c.argText=input;c.args=[input];
             const attemptsBefore=downloadAttempts;
@@ -360,6 +398,7 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             assert.equal(downloadAttempts-attemptsBefore,1);
             assert.match(c.replies.at(-1),expected);
             assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
+            fs.rmSync(cookieSource,{force:true});
         }
     }finally{stub.mock.restore();syncBuiltinESMExports();}
 });

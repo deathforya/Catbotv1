@@ -715,6 +715,8 @@ function youTubeInput(input) {
         /^(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be)$/.test(hostname);
 }
 
+const PUBLIC_YOUTUBE_FILTER = 'availability=public & age_limit<18';
+
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
     const isYouTube = youTubeInput(args.at(-1));
@@ -741,7 +743,7 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
                 cookieDir = fs.mkdtempSync(path.join(tmpdir(),'catbot-yt-cookies-'));
                 const cookieFile = path.join(cookieDir,'cookies.txt');
                 fs.writeFileSync(cookieFile,cookies.content,{mode:0o600,flag:'wx'});
-                yargs.push('--cookies',cookieFile,'--match-filters','availability=public & age_limit<18');
+                yargs.push('--cookies',cookieFile,'--match-filters',PUBLIC_YOUTUBE_FILTER);
                 cookiesStatus = 'passed';
             } catch {
                 cleanupCookies();
@@ -833,6 +835,47 @@ const staleMusicCookies = (result) => result.cookiesStatus === 'passed' &&
 
 const youTubeBotVerification = /confirm (?:you(?:'|’)re|you are) not a bot/i;
 const youTubeRateLimit = /HTTP (?:error )?429|too many requests/i;
+const youTubeChallengeFailure = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i;
+const knownYouTubeProbeClients = new Set([
+    'tv_samsung', 'tv', 'tv_downgraded', 'tv_simply', 'web', 'web_embedded', 'web_creator',
+    'web_music', 'web_safari', 'mweb', 'android', 'android_vr', 'ios', 'ios_producer', 'visionos'
+]);
+
+function ytDlpHttpFailure(detail) {
+    // Verbose format notices can mention a possible 403 without making a request.
+    const lines = detail.split('\n').filter(line=>
+        /^(?:ERROR:|WARNING:|yt_dlp\.networking\.exceptions\.HTTPError:)/.test(line) &&
+        !/\b(?:may|might|could|can)\s+(?:yield|return|cause|result in|fail with)\s+HTTP/i.test(line));
+    const status = /\bHTTP\s+(?:error\s+)?([45]\d\d)\b/i;
+    const line = lines.findLast(line=>line.startsWith('ERROR:') && status.test(line)) ||
+        lines.findLast(line=>status.test(line));
+    return {status:line?.match(status)?.[1], line:line || ''};
+}
+
+function summarizeYouTubeProbe(result) {
+    const trace = `${result.stdout}\n${result.stderr}`;
+    const {line} = ytDlpHttpFailure(result.stderr);
+    const clients = new Set();
+    const requests = /^\[youtube\] [\w-]+: Downloading ([a-z0-9_ ]{1,32}) player API JSON\s*$/gm;
+    for (const [,name] of result.stdout.matchAll(requests)) {
+        const client = name.trim().replaceAll(' ','_');
+        clients.add(knownYouTubeProbeClients.has(client) ? client : 'other');
+    }
+    let httpPhase = 'unknown';
+    if (/\bDownload of [a-f0-9]{8,}(?:-[\w.-]+)? failed/i.test(line)) httpPhase = 'player_script';
+    else if (/player API JSON/i.test(line)) httpPhase = 'player_api';
+    else if (/Unable to download API page/i.test(line)) httpPhase = 'youtube_api';
+    else if (/unable to download video data/i.test(line)) httpPhase = 'media';
+    return {
+        clients: [...clients], httpPhase, deadline: Boolean(result.timedOut),
+        verification: youTubeBotVerification.test(result.stderr),
+        invalidPlayerResponses: /All player responses are invalid/i.test(result.stderr),
+        nodeDetected: /^\[debug\] JS runtimes:.*\bnode[- ]\d/m.test(result.stderr) || /\[jsc:node\]/.test(trace),
+        challengeStarted: /Solving JS challenges/i.test(trace),
+        challengeFailed: youTubeChallengeFailure.test(result.stderr),
+        gvsPoTokenMissing: /formats require a GVS PO Token which was not provided/i.test(result.stderr)
+    };
+}
 
 export async function checkConfiguredYouTubeSession() {
     if (env.YOUTUBE_COOKIES_BASE64 === undefined && !env.COOKIES_PATH) return;
@@ -865,7 +908,8 @@ async function probeYouTubeSession() {
         else if (/Solving JS challenges|Downloading player [a-f0-9]{8}\b/i.test(trace)) stage = 'player_javascript';
         else if (/Downloading .*player API JSON/i.test(trace)) stage = 'player_api';
         else if (/Downloading webpage/i.test(trace)) stage = 'watch_page';
-        logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}; stage=${stage}; http=${failure.http || 'none'}; bytes=${bytes}`);
+        const diagnostics = summarizeYouTubeProbe(result);
+        logger.info(`[music] YouTube session probe: source=${result.cookiesSource}; file=${result.cookiesStatus}; account_cookies=${accountCookies}; cookies_rejected=${cookiesRejected}; result=${outcome}; stage=${stage}; http=${failure.http || 'none'}; bytes=${bytes}; diagnostics=${JSON.stringify(diagnostics)}`);
     } finally {
         fs.rmSync(dir,{recursive:true,force:true});
     }
@@ -874,10 +918,10 @@ async function probeYouTubeSession() {
 function musicBackendError(result, fallback) {
     const detail = result.stderr || result.error?.message || '';
     const terminalError = detail.split('\n').findLast(line=>line.startsWith('ERROR:')) || detail;
-    const http = terminalError.match(/\bHTTP\s+(?:error\s+)?([45]\d\d)\b/i)?.[1];
+    const http = ytDlpHttpFailure(detail).status;
     const botVerification = youTubeBotVerification.test(detail);
     const rateLimited = youTubeRateLimit.test(detail);
-    const runtimeMissing = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i.test(detail);
+    const runtimeMissing = youTubeChallengeFailure.test(detail);
     const downloaderMissing = result.error?.code === 'ENOENT';
     const restricted = /age.restricted|confirm your age|private video|members.only|login required|sign in|not available in your country|copyright|DRM.protected/i.test(terminalError) || http === '401';
     const unavailable = /video (?:is )?(?:unavailable|removed|not available)|premieres? in|live event will begin/i.test(terminalError) || http === '404';
@@ -893,6 +937,7 @@ function musicBackendError(result, fallback) {
     else if (rateLimited) [reason,message] = ['rate_limited','YouTube is limiting downloads from this server. Try again later.'];
     else if (restricted) [reason,message] = ['restricted','YouTube has restricted access to this video.'];
     else if (unavailable) [reason,message] = ['unavailable','This video is unavailable from the server.'];
+    else if (http === '403' && !streamId) [reason,message] = ['http_error','The media provider returned HTTP 403.'];
     else if (runtimeMissing) [reason,message] = ['challenge_failed','The server’s YouTube downloader could not read this video.'];
     else if (downloaderMissing) [reason,message] = ['missing_binary','The server’s music downloader is unavailable.'];
     else if (ioFailure) [reason,message] = ['file_error','The server could not save the download.'];
@@ -1529,6 +1574,7 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
             '--no-playlist',
             '--max-filesize', '55m',
             '--abort-on-unavailable-fragments',
+            ...(!useCookies ? ['--match-filters', PUBLIC_YOUTUBE_FILTER] : []),
             ...(checkFormats ? ['--check-formats'] : []),
             '-f', `bestaudio${filter}/best[acodec!=none]${filter}`,
             '--print', 'before_dl:CATBOT_AUDIO_START:%(format_id)s',
@@ -1547,10 +1593,13 @@ const downloadYouTubeAudio = async (url, outPathNoExt, opts = {}) => {
     let result = await download();
     if (result.status !== 0) {
         const failure = failureFor(result);
-        const staleCookies = !failure.timedOut && !failure.providerUnavailable && staleMusicCookies(result);
-        if (remaining() <= 1 || (!staleCookies && !failure.canRetryFormats)) throw failure;
+        const anonymousRetry = result.cookiesStatus === 'passed' && !result.timedOut && !result.signal &&
+            !failure.streamId && !failure.http && !failure.providerUnavailable &&
+            (failure.reason === 'timeout' ||
+                (['extractor_error', 'no_formats'].includes(failure.reason) && staleMusicCookies(result)));
+        if (remaining() <= 1 || (!anonymousRetry && !failure.canRetryFormats)) throw failure;
         const unavailableFormat = failure.http === '403' ? failure.streamId : undefined;
-        result = await download({ useCookies: !staleCookies, checkFormats: true, unavailableFormat });
+        result = await download({ useCookies: !anonymousRetry, checkFormats: !anonymousRetry, unavailableFormat });
         if (result.status !== 0) throw failureFor(result);
     }
 
