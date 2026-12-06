@@ -717,9 +717,17 @@ function youTubeInput(input) {
 
 const PUBLIC_YOUTUBE_FILTER = 'availability=public & age_limit<18';
 
+const YOUTUBE_COOLDOWN_MS = 15 * 60_000;
+let youTubeCooldownUntil = 0;
+
 const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgress) => new Promise((resolve) => {
     const trackProgress = typeof onProgress === 'function';
     const isYouTube = youTubeInput(args.at(-1));
+    const cooldownMs = youTubeCooldownUntil - Date.now();
+    if (isYouTube && cooldownMs > 0) {
+        resolve({status:null,stdout:'',stderr:'',cooldownMs,cookiesStatus:'disabled',cookiesSource:'none'});
+        return;
+    }
     const yargs = ['--js-runtimes', `node:${process.execPath}`,
         '--socket-timeout', '8', '--retries', '1', '--fragment-retries', '1',
         '--extractor-retries', isYouTube ? '0' : '1'];
@@ -794,8 +802,10 @@ const runYtDlp = (args, timeoutMs = MUSIC_DL_TIMEOUT, useCookies = true, onProgr
         clearTimeout(timer);
         if (trackProgress) { flushProgress('out'); flushProgress('err'); }
         cleanupCookies();
+        const cooldownMs = isYouTube && youTubeRateLimit.test(stderr) ? YOUTUBE_COOLDOWN_MS : 0;
+        if (cooldownMs) youTubeCooldownUntil = Date.now() + cooldownMs;
         logger.debug(`[music] yt-dlp finished: status=${status} in ${Date.now() - started}ms`);
-        resolve({ status, stdout, stderr, signal, timedOut, error: error || null, cookiesStatus, cookiesSource });
+        resolve({ status, stdout, stderr, signal, timedOut, error: error || null, cookiesStatus, cookiesSource, cooldownMs });
     };
 
     const progBuf = { out: '', err: '' };
@@ -834,7 +844,7 @@ const staleMusicCookies = (result) => result.cookiesStatus === 'passed' &&
     /cookies? (?:are |is )?(?:no longer valid|expired|invalid)|could not (?:load|read).*cookies?|does not look like a Netscape format cookies file/i.test(result.stderr || '');
 
 const youTubeBotVerification = /confirm (?:you(?:'|’)re|you are) not a bot/i;
-const youTubeRateLimit = /HTTP (?:error )?429|too many requests/i;
+const youTubeRateLimit = /^(?:ERROR:|WARNING:|yt_dlp\.networking\.exceptions\.HTTPError:).*\b(?:HTTP (?:error )?429|too many requests)\b/im;
 const youTubeChallengeFailure = /no supported javascript runtime|challenge solver.*(?:missing|unavailable)|challenge solving failed/i;
 const knownYouTubeProbeClients = new Set([
     'tv_samsung', 'tv', 'tv_downgraded', 'tv_simply', 'web', 'web_embedded', 'web_creator',
@@ -892,11 +902,11 @@ function summarizeYouTubeProbe(result) {
     };
 }
 
-export async function checkConfiguredYouTubeSession() {
+export async function checkConfiguredYouTubeSession({ testDownload = true } = {}) {
     if (env.YOUTUBE_COOKIES_BASE64 === undefined && !env.COOKIES_PATH) return;
     const {source,status} = readMusicCookies();
     logger.info(`[music] configured YouTube cookie file: source=${source}; status=${status}`);
-    if (status === 'readable') await probeYouTubeSession();
+    if (status === 'readable' && testDownload) await probeYouTubeSession();
 }
 
 async function probeYouTubeSession() {
@@ -949,7 +959,7 @@ function musicBackendError(result, fallback) {
     const terminalError = detail.split('\n').findLast(line=>line.startsWith('ERROR:')) || detail;
     const http = ytDlpHttpFailure(detail).status;
     const botVerification = youTubeBotVerification.test(detail);
-    const rateLimited = youTubeRateLimit.test(detail);
+    const rateLimited = result.cooldownMs > 0 || youTubeRateLimit.test(detail);
     const runtimeMissing = youTubeChallengeFailure.test(detail);
     const downloaderMissing = result.error?.code === 'ENOENT';
     const restricted = /age.restricted|confirm your age|private video|members.only|login required|sign in|not available in your country|copyright|DRM.protected/i.test(terminalError) || http === '401';
@@ -963,7 +973,11 @@ function musicBackendError(result, fallback) {
     let message = fallback;
     let reason = 'extractor_error';
     if (botVerification) [reason,message] = ['bot_verification','YouTube is asking this server to verify its sign-in.'];
-    else if (rateLimited) [reason,message] = ['rate_limited','YouTube is limiting downloads from this server. Try again later.'];
+    else if (rateLimited) {
+        reason = 'rate_limited';
+        const retryIn = result.cooldownMs > 0 ? ` Try again in about ${Math.ceil(result.cooldownMs / 60_000)} min.` : ' Try again later.';
+        message = 'YouTube is limiting downloads from this server.' + retryIn;
+    }
     else if (restricted) [reason,message] = ['restricted','YouTube has restricted access to this video.'];
     else if (unavailable) [reason,message] = ['unavailable','This video is unavailable from the server.'];
     else if (http === '403' && !streamId) [reason,message] = ['http_error','The media provider returned HTTP 403.'];
@@ -4698,7 +4712,8 @@ async function main() {
 
     const hub = new Hub();
     await hub.boot();
-    checkConfiguredYouTubeSession().catch(()=>logger.warn('[music] YouTube session probe could not run'));
+    checkConfiguredYouTubeSession({testDownload:env.YOUTUBE_STARTUP_PROBE === '1'})
+        .catch(()=>logger.warn('[music] YouTube session probe could not run'));
 
     const server = await startWebServer(hub);
 

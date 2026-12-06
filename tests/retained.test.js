@@ -142,6 +142,9 @@ test('YouTube cookie probe validates and prioritizes environment input without l
             assert.match(logs.mock.calls.at(-1).arguments.join(' '),new RegExp('source=environment; status='+status));
         }
         process.env.YOUTUBE_COOKIES_BASE64=encode(envJar);
+        await checkConfiguredYouTubeSession({testDownload:false});
+        assert.equal(jars.length,0);
+        assert.match(logs.mock.calls.at(-1).arguments.join(' '),/source=environment; status=readable/);
         await checkConfiguredYouTubeSession();
         assert.deepEqual(jars,[expectedEnvJar]);
         assert.match(logs.mock.calls.at(-1).arguments.join(' '),/source=environment; file=passed; account_cookies=true; .*result=public_audio_downloaded; stage=download; http=none; bytes=6/);
@@ -406,7 +409,6 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
         for (const [message,expected] of [
             ["Sign in to confirm you're not a bot",/verify its sign-in/],
             ["The provided YouTube account cookies are no longer valid.\nERROR: Sign in to confirm you're not a bot",/verify its sign-in/],
-            ['HTTP Error 429: Too Many Requests',/YouTube is limiting downloads/],
             ['HTTP Error 403: Forbidden',/HTTP 403/],
             ['Unable to download API page: The read operation timed out',/timed out/],
             ['Sign in to confirm your age',/restricted access/]
@@ -422,5 +424,31 @@ test('music engine produces audio, video and playlist ZIPs from provider fixture
             assert.equal(fs.readdirSync(root).some(n=>n.startsWith('music_')),false);
             fs.rmSync(cookieSource,{force:true});
         }
+
+        t.mock.timers.enable({apis:['Date']});
+        try {
+            const first=context();
+            first.argText='https://youtu.be/fixture0001';
+            blocked='HTTP Error 429: Too Many Requests';
+            const attemptsBefore=downloadAttempts;
+            await registry.resolve('play').run(first);
+            assert.equal(downloadAttempts,attemptsBefore+1);
+            assert.match(first.replies.at(-1),/YouTube is limiting downloads.*15 min/);
+
+            blocked='';
+            const second=context();
+            second.argText=first.argText;
+            second.sender='other-fixture@s.whatsapp.net';
+            await registry.resolve('play').run(second);
+            assert.equal(downloadAttempts,attemptsBefore+1);
+            assert.match(second.replies.at(-1),/15 min/);
+
+            t.mock.timers.tick(15*60_000);
+            const afterCooldown=context();
+            afterCooldown.argText=first.argText;
+            await registry.resolve('play').run(afterCooldown);
+            assert.equal(downloadAttempts,attemptsBefore+2);
+            assert.deepEqual(afterCooldown.delivered.at(-1)?.bytes,audio);
+        } finally { t.mock.timers.reset(); }
     }finally{stub.mock.restore();syncBuiltinESMExports();}
 });

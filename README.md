@@ -132,6 +132,7 @@ Open `http://localhost:3000`, pair a device, and send `Hi` to the bot. Send
 | `DATA_DIR` | `./store` | JSON storage and temp files |
 | `SESSION_DIR` | `./sessions` | Baileys auth state |
 | `YOUTUBE_COOKIES_BASE64` | — | Optional Base64-encoded UTF-8 Netscape `cookies.txt` secret. Takes precedence over `COOKIES_PATH` when set. |
+| `YOUTUBE_STARTUP_PROBE` | `0` | Set to `1` to run the optional YouTube download probe at startup when cookies are configured. |
 | `COOKIES_PATH` | `store/cookies.txt` | Optional path to a Netscape cookie file. Also accepts a Render Secret File path. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `FFMPEG_PATH` | auto | FFmpeg binary override |
