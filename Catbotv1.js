@@ -2498,7 +2498,7 @@ registry.register({
             const number = session.self ? `+${numberFromJid(session.self)}` : (session.phone ? `+${session.phone}` : 'unknown');
             return `• *${session.id}* — ${number} — ${state}`;
         });
-        await ctx.reply(`📱 *Sessions*\n${lines.join('\n')}`);
+        await ctx.reply(`*Sessions*\n${lines.join('\n')}`);
     }
 });
 
@@ -3778,352 +3778,26 @@ const requirePairToken = (req, res, next) => {
 };
 
 const BASE_CSS = `
-    @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&display=swap');
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-        font-family: 'Outfit', sans-serif;
-        background: linear-gradient(135deg, #0B0816 0%, #120E25 50%, #05030B 100%);
-        background-attachment: fixed;
-        color: #F3F4F6;
-        min-height: 100vh;
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        padding: 2rem 1rem;
-        overflow-x: hidden;
-    }
-    .container {
-        width: 100%;
-        max-width: 580px;
-        background: rgba(255, 255, 255, 0.02);
-        backdrop-filter: blur(20px);
-        -webkit-backdrop-filter: blur(20px);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 24px;
-        padding: 2.5rem;
-        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
-        animation: fadeIn 0.8s ease-out;
-        position: relative;
-        overflow: hidden;
-    }
-    .container::before {
-        content: '';
-        position: absolute;
-        top: -120px;
-        right: -120px;
-        width: 300px;
-        height: 300px;
-        background: radial-gradient(circle, rgba(139, 92, 246, 0.18) 0%, transparent 70%);
-        pointer-events: none;
-    }
-    .container::after {
-        content: '';
-        position: absolute;
-        bottom: -140px;
-        left: -140px;
-        width: 320px;
-        height: 320px;
-        background: radial-gradient(circle, rgba(99, 102, 241, 0.14) 0%, transparent 70%);
-        pointer-events: none;
-    }
-    .container > * { position: relative; z-index: 1; }
-    @keyframes fadeIn { from { opacity: 0; transform: translateY(20px); } to { opacity: 1; transform: translateY(0); } }
-    .header { text-align: center; margin-bottom: 2.5rem; }
-    .header h1 {
-        font-size: 2.2rem;
-        font-weight: 800;
-        background: linear-gradient(135deg, #A855F7 0%, #6366F1 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0.5rem;
-        letter-spacing: -0.5px;
-    }
-    .header .subtitle {
-        color: #9CA3AF;
-        font-size: 0.85rem;
-        text-transform: uppercase;
-        letter-spacing: 2px;
-        font-weight: 600;
-    }
-    .stats-grid { display: flex; flex-direction: column; gap: 1rem; margin-bottom: 2.5rem; }
-    .stat-card {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 16px;
-        padding: 1.25rem 1.5rem;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        transition: all 0.3s ease;
-    }
-    .stat-card:hover {
-        background: rgba(255, 255, 255, 0.05);
-        border-color: rgba(255, 255, 255, 0.1);
-        transform: translateY(-2px);
-    }
-    .stat-info { display: flex; align-items: center; gap: 0.75rem; }
-    .stat-icon { font-size: 1.25rem; }
-    .stat-label { color: #9CA3AF; font-size: 0.95rem; font-weight: 500; }
-    .stat-value { font-weight: 600; font-size: 1.05rem; }
-    .status-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.5rem;
-        padding: 0.35rem 0.85rem;
-        border-radius: 20px;
-        font-size: 0.85rem;
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-    .status-pill.online { background: rgba(16, 185, 129, 0.1); color: #34D399; border: 1px solid rgba(16, 185, 129, 0.2); }
-    .status-pill.offline { background: rgba(239, 68, 68, 0.1); color: #F87171; border: 1px solid rgba(239, 68, 68, 0.2); }
-    .status-pill.hb-degraded { background: rgba(245, 158, 11, 0.1); color: #FBBF24; border: 1px solid rgba(245, 158, 11, 0.2); }
-    .btn-group { display: flex; gap: 1rem; }
-    .btn {
-        flex: 1;
-        padding: 1rem;
-        border-radius: 14px;
-        font-weight: 600;
-        font-size: 0.95rem;
-        cursor: pointer;
-        transition: all 0.3s ease;
-        text-align: center;
-        text-decoration: none;
-        display: flex;
-        justify-content: center;
-        align-items: center;
-        gap: 0.5rem;
-        font-family: 'Outfit', sans-serif;
-    }
-    .btn-primary {
-        background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%);
-        color: white;
-        border: none;
-        box-shadow: 0 4px 15px rgba(139, 92, 246, 0.3);
-    }
-    .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(139, 92, 246, 0.4); filter: brightness(1.1); }
-    .btn-secondary {
-        background: rgba(255, 255, 255, 0.05);
-        color: #E5E7EB;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-    }
-    .btn-secondary:hover { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.15); transform: translateY(-2px); }
-    .footer {
-        margin-top: 2rem;
-        text-align: center;
-        font-size: 0.85rem;
-        color: #6B7280;
-        display: flex;
-        flex-direction: column;
-        gap: 0.5rem;
-    }
-    .countdown { font-weight: 500; color: #A855F7; }
-    :focus-visible { outline: 2px solid #A855F7; outline-offset: 2px; }
-    @media (max-width: 480px) {
-        .container { padding: 1.5rem 1.1rem; border-radius: 20px; }
-        .header h1 { font-size: 1.7rem; }
-        .stat-card { flex-direction: column; align-items: flex-start; gap: 0.6rem; padding: 1rem 1.15rem; }
-        .btn-group { flex-direction: column; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-        *, *::before, *::after {
-            animation-duration: 0.01ms !important;
-            animation-iteration-count: 1 !important;
-            transition-duration: 0.01ms !important;
-        }
-    }
+:root{color-scheme:light;--paper:#f6f3ed;--surface:#fffdf9;--ink:#202c3c;--muted:#65707c;--line:#dedbd4;--navy:#24384e;--accent:#a65e3c;--wash:#ede8df;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--ink);background:var(--paper);font-synthesis:none}
+*{box-sizing:border-box}body{margin:0}button,input{font:inherit}button,a{-webkit-tap-highlight-color:transparent}a{color:var(--navy)}[hidden]{display:none!important}
+.container{max-width:1120px;width:calc(100% - 64px);margin:auto;padding:0 0 32px}
+.site-nav{min-height:80px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);gap:16px}
+.brand{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:700;letter-spacing:-.045em}.brand-mark{width:35px;height:35px;display:grid;place-items:center;border-radius:9px;background:var(--navy);color:#f3d3b7}.brand-mark svg{width:24px;height:24px}.nav-caption{font-size:.8rem;color:var(--muted)}
+.header{margin:0;padding:45px 0 28px}.eyebrow{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.14em;color:var(--accent);margin:0 0 12px}.header h1{margin:0;font-size:clamp(2.5rem,6vw,4.9rem);line-height:1.02;letter-spacing:-.075em;font-weight:650}.header h1 em{font-family:Georgia,serif;font-weight:400;color:var(--accent);letter-spacing:-.055em}.header .subtitle{margin:16px 0 0;color:var(--muted);font-size:1rem;line-height:1.55;max-width:460px}
+.dashboard-hero{display:grid;grid-template-columns:1fr .85fr;gap:48px;align-items:center;padding:25px 0 38px}.dashboard-hero .header{padding:0}.hero-art{position:relative;isolation:isolate;overflow:hidden;min-height:240px;border-radius:20px;background:#203347;color:#efd0b7;display:grid;place-items:center;border:1px solid #172a3d;background-image:radial-gradient(ellipse at 50% 45%,#3d5063 0%,transparent 65%),radial-gradient(circle,#f2d5bd26 1px,transparent 1px);background-size:auto,18px 18px}
+.hero-art svg{width:min(88%,330px);height:200px;overflow:visible}.hero-art .ring{transform-origin:160px 100px;animation:orbit-drift 18s linear infinite}.hero-art .ring.reverse{animation-direction:reverse;animation-duration:24s}.hero-art .packet{offset-path:path("M 47 100 C 65 12 255 12 273 100 S 65 188 47 100");animation:packet-flow 5s linear infinite;offset-rotate:0deg}.hero-art .packet.second{animation-delay:-2.5s}.hero-art .core{transform-origin:160px 100px;animation:core-arrive .9s cubic-bezier(.16,1,.3,1) both}.hero-caption{position:absolute;bottom:14px;left:16px;font-size:.68rem;letter-spacing:.12em;text-transform:uppercase;color:#e5d5c7}
+@keyframes orbit-drift{to{transform:rotate(360deg)}}@keyframes packet-flow{to{offset-distance:100%}}@keyframes core-arrive{from{opacity:0;transform:scale(.65) rotate(-12deg)}to{opacity:1;transform:scale(1) rotate(0)}}@keyframes enter{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+.section-title{font-size:.9rem;font-weight:650;margin:26px 0 12px;letter-spacing:-.01em}.stats-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--surface);margin-bottom:24px}.stat-card{padding:22px 18px;min-height:106px;border-right:1px solid var(--line);border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:14px;justify-content:space-between;animation:enter .5s ease both}.stat-card:nth-child(4n){border-right:0}.stat-card:nth-child(n+5){border-bottom:0}.stat-card:nth-child(2){animation-delay:40ms}.stat-card:nth-child(3){animation-delay:80ms}.stat-card:nth-child(4){animation-delay:120ms}.stat-card:nth-child(5){animation-delay:160ms}.stat-card:nth-child(6){animation-delay:200ms}.stat-card:nth-child(7){animation-delay:240ms}.stat-card:nth-child(8){animation-delay:280ms}.stat-info{display:flex;align-items:center;gap:7px}.stat-icon{display:none}.stat-label{font-size:.78rem;color:var(--muted)}.stat-value{font-size:clamp(.9rem,1.7vw,1.35rem);font-weight:650;letter-spacing:-.03em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.status-pill,.status-badge{display:inline-flex;align-items:center;gap:7px;font-size:.8rem;font-weight:650;letter-spacing:0}.status-pill:before,.status-dot{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}.online,.connected{color:#267451}.offline,.failed{color:#a54b3d}.hb-degraded,.pending{color:#986020}.connecting{color:#456e9c}.expired,.closed{color:var(--muted)}.connecting .status-dot,.pending .status-dot{animation:signal 1.8s ease-out infinite}@keyframes signal{50%{box-shadow:0 0 0 5px #a65e3c22}}
+.btn-group,.actions{display:flex;gap:10px;flex-wrap:wrap}.btn,.btn-generate,.btn-copy{display:inline-flex;align-items:center;justify-content:center;gap:12px;min-height:46px;padding:0 18px;border-radius:9px;border:1px solid transparent;font-size:.9rem;font-weight:650;text-decoration:none;cursor:pointer;transition:background .18s,transform .25s cubic-bezier(.2,.8,.2,1)}.btn-primary,.btn-generate{background:var(--navy);color:white}.btn-primary:hover,.btn-generate:hover{background:#15283d;transform:translateY(-1px)}.btn-secondary,.btn-copy{background:var(--surface);color:var(--ink);border-color:var(--line)}.btn-secondary:hover,.btn-copy:hover{background:var(--wash)}.btn:active,.btn-copy:active,.btn-generate:active{transform:scale(.98)}button:disabled{opacity:.65;cursor:wait;transform:none!important}:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.footer{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--line);margin-top:36px;padding-top:16px;font-size:.75rem;color:var(--muted)}.countdown{font-size:.78rem;color:var(--muted)}.countdown span{font-variant-numeric:tabular-nums;color:var(--accent)}
+@media(max-width:760px){.container{width:calc(100% - 32px)}.dashboard-hero{grid-template-columns:1fr;gap:24px;padding:30px 0}.hero-art{min-height:210px}.stats-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stat-card:nth-child(2n){border-right:0}.stat-card:nth-child(n+5){border-bottom:1px solid var(--line)}.stat-card:nth-child(n+7){border-bottom:0}.stat-card{padding:16px;min-height:92px}.site-nav{min-height:66px}.header{padding-top:30px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 `;
-
 const PAIR_CSS = `
-    .input-card {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 20px;
-        padding: 1.5rem;
-        margin-bottom: 1.5rem;
-    }
-    .input-label {
-        font-size: 0.8rem;
-        color: #6B7280;
-        letter-spacing: 2px;
-        font-weight: 700;
-        text-transform: uppercase;
-        margin-bottom: 0.75rem;
-    }
-    .input-wrapper {
-        display: flex;
-        align-items: center;
-        background: rgba(0, 0, 0, 0.2);
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        border-radius: 14px;
-        padding: 0.75rem 1rem;
-        margin-bottom: 1rem;
-    }
-    .input-wrapper:focus-within { border-color: #A855F7; box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.15); }
-    .input-prefix { font-size: 1.1rem; color: #9CA3AF; font-weight: 600; margin-right: 0.5rem; }
-    .phone-input {
-        background: none;
-        border: none;
-        outline: none;
-        color: #F3F4F6;
-        font-size: 1.1rem;
-        font-family: 'Outfit', sans-serif;
-        width: 100%;
-        font-weight: 500;
-    }
-    .phone-input::placeholder { color: #4B5563; }
-    .btn-generate {
-        width: 100%;
-        padding: 1rem;
-        border-radius: 14px;
-        font-weight: 700;
-        font-size: 1rem;
-        cursor: pointer;
-        transition: all 0.3s ease;
-        background: linear-gradient(135deg, #8B5CF6 0%, #6366F1 100%);
-        color: white;
-        border: none;
-        box-shadow: 0 4px 15px rgba(139, 92, 246, 0.3);
-        font-family: 'Outfit', sans-serif;
-    }
-    .btn-generate:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(139, 92, 246, 0.4); filter: brightness(1.1); }
-    .btn-generate:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
-    .status-msg { margin-top: 1rem; font-size: 0.9rem; text-align: center; min-height: 1.5rem; }
-    .status-msg.error { color: #F87171; }
-    .status-msg.success { color: #34D399; }
-    .pair-card {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.05);
-        border-radius: 20px;
-        padding: 1.5rem;
-        margin-bottom: 1.5rem;
-        position: relative;
-    }
-    .pair-card-top {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 0.75rem;
-        flex-wrap: wrap;
-        margin-bottom: 1rem;
-    }
-    .session-badge {
-        display: inline-block;
-        background: rgba(139, 92, 246, 0.15);
-        color: #C084FC;
-        border: 1px solid rgba(139, 92, 246, 0.25);
-        padding: 0.25rem 0.75rem;
-        border-radius: 12px;
-        font-size: 0.8rem;
-        font-weight: 600;
-        text-transform: uppercase;
-    }
-    .phone-display { font-size: 1.25rem; font-weight: 700; margin-bottom: 1.25rem; }
-    .code-container {
-        background: rgba(0, 0, 0, 0.2);
-        border: 1px dashed rgba(255, 255, 255, 0.15);
-        border-radius: 16px;
-        padding: 1.5rem;
-        text-align: center;
-        margin-bottom: 1.5rem;
-    }
-    .code-label { font-size: 0.8rem; color: #6B7280; letter-spacing: 2px; font-weight: 700; margin-bottom: 0.5rem; }
-    .code-value {
-        font-size: 3rem;
-        font-weight: 800;
-        letter-spacing: 4px;
-        color: #F3F4F6;
-        margin-bottom: 1rem;
-        text-shadow: 0 0 20px rgba(255, 255, 255, 0.1);
-        word-break: break-all;
-    }
-    .btn-copy {
-        background: rgba(255, 255, 255, 0.05);
-        color: #E5E7EB;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-        padding: 0.5rem 1.25rem;
-        border-radius: 10px;
-        font-weight: 600;
-        font-size: 0.85rem;
-        cursor: pointer;
-        transition: all 0.3s ease;
-        font-family: 'Outfit', sans-serif;
-    }
-    .btn-copy:hover { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.2); }
-    .meta-grid {
-        display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 1rem;
-        font-size: 0.85rem;
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
-        padding-top: 1rem;
-    }
-    .meta-item { display: flex; flex-direction: column; gap: 0.25rem; }
-    .meta-label { color: #6B7280; font-weight: 500; }
-    .meta-val { font-weight: 600; color: #D1D5DB; }
-    .status-badge {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.4rem;
-        padding: 0.2rem 0.6rem;
-        border-radius: 999px;
-        font-size: 0.75rem;
-        font-weight: 700;
-        letter-spacing: 0.5px;
-        text-transform: uppercase;
-        border: 1px solid transparent;
-    }
-    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
-    .status-badge.pending { background: rgba(245, 158, 11, 0.15); color: #FBBF24; border-color: rgba(245, 158, 11, 0.3); }
-    .status-badge.connecting { background: rgba(96, 165, 250, 0.15); color: #60A5FA; border-color: rgba(96, 165, 250, 0.3); }
-    .status-badge.connected { background: rgba(16, 185, 129, 0.15); color: #34D399; border-color: rgba(16, 185, 129, 0.3); }
-    .status-badge.failed { background: rgba(239, 68, 68, 0.15); color: #F87171; border-color: rgba(239, 68, 68, 0.3); }
-    .status-badge.expired { background: rgba(156, 163, 175, 0.15); color: #9CA3AF; border-color: rgba(156, 163, 175, 0.3); }
-    .status-badge.closed { background: rgba(156, 163, 175, 0.1); color: #9CA3AF; border-color: rgba(156, 163, 175, 0.25); }
-    .status-badge.connecting .status-dot, .status-badge.pending .status-dot { animation: pulseDot 1.4s ease-in-out infinite; }
-    @keyframes pulseDot {
-        0%, 100% { opacity: 1; transform: scale(1); }
-        50% { opacity: 0.4; transform: scale(0.7); }
-    }
-    .pair-reason {
-        background: rgba(239, 68, 68, 0.08);
-        border: 1px solid rgba(239, 68, 68, 0.2);
-        color: #FCA5A5;
-        border-radius: 10px;
-        padding: 0.6rem 0.85rem;
-        font-size: 0.85rem;
-        margin-bottom: 1.25rem;
-    }
-    .code-container.code-empty { opacity: 0.5; }
-    .code-value.code-na { color: #6B7280; }
-    .empty-state {
-        text-align: center;
-        color: #6B7280;
-        font-size: 0.95rem;
-        padding: 2rem 1rem;
-        border: 1px dashed rgba(255, 255, 255, 0.1);
-        border-radius: 16px;
-        margin-bottom: 1.5rem;
-    }
-    .actions { display: flex; gap: 1rem; margin-top: 1.5rem; }
-    .countdown { text-align: center; margin-top: 1.5rem; font-size: 0.85rem; color: #6B7280; }
-    .countdown span { color: #A855F7; font-weight: 600; }
-    .section-title {
-        font-size: 1.1rem;
-        color: #9CA3AF;
-        margin-bottom: 1rem;
-        text-align: center;
-        font-weight: 600;
-        letter-spacing: 1px;
-        text-transform: uppercase;
-    }
-    @media (max-width: 480px) {
-        .code-value { font-size: 2rem; letter-spacing: 2px; }
-        .header h1 { font-size: 1.6rem; }
-        .meta-grid { grid-template-columns: 1fr; }
-        .pair-card-top { flex-direction: column; align-items: flex-start; }
-    }
+.pair-page{max-width:760px}.input-card,.pair-card{border:1px solid var(--line);border-radius:14px;background:var(--surface);padding:24px;margin-bottom:16px}.input-label{display:block;font-weight:650;font-size:.82rem;margin-bottom:10px}.input-wrapper{display:flex;align-items:center;gap:10px;border:1px solid var(--line);background:var(--paper);border-radius:9px;padding:12px;margin-bottom:12px}.input-wrapper:focus-within{border-color:var(--accent)}.input-prefix{color:var(--muted)}.phone-input{width:100%;background:none;border:0;outline:none;color:var(--ink);font-size:16px}.btn-generate{width:100%}.status-msg{font-size:.84rem;line-height:1.45;margin-top:12px;color:var(--muted)}.status-msg:empty{display:none}.status-msg.error,.pair-reason{color:#a54b3d}.status-msg.success{color:#267451}.pair-card-top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:16px}.session-badge{font-size:.75rem;color:var(--muted);overflow-wrap:anywhere}.phone-display{font-size:1.1rem;font-weight:650;margin-bottom:16px}.code-container{position:relative;overflow:hidden;padding:22px 12px;background:#eae5db;border:1px solid var(--line);border-radius:10px;text-align:center;margin-bottom:16px}.code-label{font-size:.68rem;font-weight:650;letter-spacing:.12em;color:var(--muted);margin-bottom:12px}.code-value{display:flex;justify-content:center;flex-wrap:wrap;gap:4px;min-height:38px;font-size:clamp(1.25rem,5vw,2.3rem);font-weight:650;letter-spacing:.05em;font-variant-numeric:tabular-nums;margin-bottom:12px}.code-digit{display:grid;place-items:center;min-width:.9em;padding:2px 3px;border-radius:5px;background:var(--surface);border:1px solid var(--line);box-shadow:0 2px 0 #24384e12}.code-new .code-digit{animation:digit-arrive .68s cubic-bezier(.16,1,.3,1) both;animation-delay:calc(var(--i)*42ms)}.code-new:after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(110deg,transparent 30%,#ffffff70 50%,transparent 70%);transform:translateX(-100%);animation:code-sweep 1s .15s ease both}@keyframes digit-arrive{from{opacity:0;transform:perspective(300px) rotateX(-80deg) translateY(12px) scale(.8)}to{opacity:1;transform:none}}@keyframes code-sweep{to{transform:translateX(100%)}}.code-na{color:var(--muted)}.btn-copy{min-height:36px;font-size:.78rem}.meta-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;border-top:1px solid var(--line);padding-top:14px}.meta-label{font-size:.72rem;color:var(--muted);margin-bottom:5px}.meta-val{font-size:.82rem;overflow-wrap:anywhere}.pair-reason{font-size:.85rem;margin-bottom:12px}.empty-state{padding:24px;border:1px dashed var(--line);border-radius:12px;color:var(--muted);font-size:.85rem}.actions{margin:20px 0}.pair-loader{display:none;align-items:center;justify-content:center;height:70px;gap:5px;perspective:300px}.is-generating .pair-loader{display:flex}.pair-loader i{width:12px;height:22px;border-radius:4px;background:var(--navy);animation:pair-wave 1.3s cubic-bezier(.4,0,.2,1) infinite;animation-delay:calc(var(--i)*100ms)}@keyframes pair-wave{0%,100%{transform:rotateY(0) translateY(0);opacity:.4}50%{transform:rotateY(180deg) translateY(-10px);opacity:1;background:var(--accent)}}@media(max-width:480px){.input-card,.pair-card{padding:16px}.meta-grid{grid-template-columns:1fr}}
 `;
+const brandMarkup = (name, caption) => `<nav class="site-nav"><div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 14V5l8 5h4l8-5v9c3 8-2 13-10 13S3 22 6 14Z"/><path d="M11 17h1m8 0h1m-7 5 2 1 2-1"/></svg></span>${escapeHtml(name)}</div><span class="nav-caption">${escapeHtml(caption)}</span></nav>`;
+const dashboardArt = `<figure class="hero-art" aria-hidden="true"><svg viewBox="0 0 320 200" fill="none"><ellipse class="ring" cx="160" cy="100" rx="117" ry="58" stroke="#e6b994" stroke-opacity=".45" stroke-dasharray="4 8"/><ellipse class="ring reverse" cx="160" cy="100" rx="76" ry="83" stroke="#f0d7bf" stroke-opacity=".24"/><path d="M47 100C65 12 255 12 273 100S65 188 47 100" stroke="#e9c7a9" stroke-opacity=".35"/><g class="core"><rect x="118" y="58" width="84" height="84" rx="22" fill="#f1ddc8" stroke="#fff2df"/><path d="M140 96V76l15 10h10l15-10v20c6 15-4 25-20 25s-26-10-20-25Z" stroke="#24384e" stroke-width="3" stroke-linejoin="round"/><path d="M149 99h2m18 0h2m-15 10 4 2 4-2" stroke="#24384e" stroke-width="3" stroke-linecap="round"/></g><g class="packet"><rect x="-15" y="-9" width="30" height="18" rx="5" fill="#b97551"/><path d="M-7 0H7" stroke="#fff0de" stroke-width="2"/></g><g class="packet second"><rect x="-15" y="-9" width="30" height="18" rx="5" fill="#e9d0b9"/><path d="M-7 0H7" stroke="#24384e" stroke-width="2"/></g></svg><figcaption class="hero-caption">WhatsApp · Utility hub</figcaption></figure>`;
 
 function renderDashboard(hub, req, res) {
     const sessions = hub.getAll();
@@ -4155,10 +3829,9 @@ function renderDashboard(hub, req, res) {
 </head>
 <body>
     <div class="container">
-        <div class="header">
-            <h1>${escapeHtml(BOT_NAME)}</h1>
-            <div class="subtitle">Control Dashboard</div>
-        </div>
+        ${brandMarkup(BOT_NAME, "Control dashboard")}
+        <section class="dashboard-hero"><div class="header"><p class="eyebrow">Workspace / Overview</p><h1>Your bot.<br><em>In control.</em></h1><p class="subtitle">Manage connected devices and monitor your WhatsApp utility hub.</p><div class="btn-group" style="margin-top:22px"><a href="/pair?token=${encodeURIComponent(PAIR_TOKEN)}" class="btn btn-primary">Pair a device <span aria-hidden="true">↗</span></a><a href="/" class="btn btn-secondary">Refresh</a></div></div>${dashboardArt}</section>
+        <h2 class="section-title">System overview</h2>
 
         <div class="stats-grid">
             <div class="stat-card">
@@ -4195,10 +3868,7 @@ function renderDashboard(hub, req, res) {
             </div>
         </div>
 
-        <div class="btn-group">
-            <a href="/pair?token=${encodeURIComponent(PAIR_TOKEN)}" class="btn btn-primary">🔑 Pair a Device</a>
-            <a href="/" class="btn btn-secondary">🔄 Refresh</a>
-        </div>
+
 
         <div class="footer">
             <div>${escapeHtml(BOT_NAME)} v${escapeHtml(VERSION)}</div>
@@ -4280,7 +3950,7 @@ const statusCard = (pairing) => {
         ? `<div class="code-container">
                 <div class="code-label">PAIRING CODE</div>
                 <div class="code-value" id="code-${escapeHtml(pairing.id)}">${escapeHtml(code)}</div>
-                <button class="btn-copy" type="button" onclick="copyCode(this)" data-code="${escapeHtml(code)}">📋 Copy Code</button>
+                <button class="btn-copy" type="button" onclick="copyCode(this)" data-code="${escapeHtml(code)}">Copy code</button>
             </div>`
         : `<div class="code-container code-empty">
                 <div class="code-label">PAIRING CODE</div>
@@ -4293,7 +3963,7 @@ const statusCard = (pairing) => {
                 <span class="status-dot" aria-hidden="true"></span>${meta.label}
             </span>
         </div>
-        <div class="phone-display">📱 ${phone}</div>
+        <div class="phone-display">${phone}</div>
         ${codeBlock}
         ${reason}
         <div class="meta-grid">
@@ -4322,27 +3992,26 @@ function renderPairing(hub, req, res) {
     <style>${BASE_CSS}${PAIR_CSS}</style>
 </head>
 <body>
-    <div class="container">
-        <div class="header">
-            <h1>Link Device</h1>
-            <p class="subtitle">Generate a pairing code for WhatsApp</p>
-        </div>
+    <div class="container pair-page">
+        ${brandMarkup(BOT_NAME, "Device pairing")}
+        <div class="header"><p class="eyebrow">Workspace / Devices</p><h1>Link a <em>device.</em></h1><p class="subtitle">Generate a pairing code, then enter it in WhatsApp under Linked devices.</p></div>
 
         <div class="input-card">
-            <div class="input-label">Phone Number</div>
+            <label class="input-label" for="phone-input">Phone number with country code</label>
             <div class="input-wrapper">
                 <span class="input-prefix">+</span>
                 <input type="text" id="phone-input" class="phone-input" placeholder="919876543210" inputmode="numeric" />
             </div>
-            <button id="generate-btn" class="btn-generate" onclick="handleGenerate()">⚡ Generate Pair Code</button>
-            <div id="status-msg" class="status-msg"></div>
+            <button id="generate-btn" class="btn-generate" onclick="handleGenerate()">Generate pairing code <span aria-hidden="true">↗</span></button>
+            <div class="pair-loader" aria-hidden="true"><i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i><i style="--i:4"></i><i style="--i:5"></i></div>
+            <div id="status-msg" class="status-msg" role="status"></div>
         </div>
 
         <div class="section-title" id="section-title" ${pairings.length ? '' : 'hidden'}>Pairing Codes</div>
         <div id="pair-cards" aria-live="polite">${cards}${empty}</div>
 
         <div class="actions">
-            <a href="/" class="btn btn-primary">🏠 Dashboard</a>
+            <a href="/" class="btn btn-primary">← Dashboard</a>
         </div>
 
         <div class="countdown" id="poll-indicator">Live updates every <span id="timer">2</span>s</div>
@@ -4368,6 +4037,7 @@ function renderPairing(hub, req, res) {
             });
         }
 
+        function digitHtml(code) { return Array.from(code).map(function(d,i){return '<span class="code-digit" style="--i:'+i+'">'+esc(d)+'</span>';}).join(''); }
         function cardHtml(v) {
             const meta = STATUS_META[v.status] || STATUS_META.idle;
             const phone = v.phone ? '+' + esc(v.phone) : 'N/A';
@@ -4378,8 +4048,8 @@ function renderPairing(hub, req, res) {
             const codeBlock = code
                 ? '<div class="code-container">' +
                       '<div class="code-label">PAIRING CODE</div>' +
-                      '<div class="code-value">' + esc(code) + '</div>' +
-                      '<button class="btn-copy" type="button" onclick="copyCode(this)" data-code="' + esc(code) + '">📋 Copy Code</button>' +
+                      '<div class="code-value" aria-label="' + esc(code) + '">' + digitHtml(code) + '</div>' +
+                      '<button class="btn-copy" type="button" onclick="copyCode(this)" data-code="' + esc(code) + '">Copy code</button>' +
                   '</div>'
                 : '<div class="code-container code-empty">' +
                       '<div class="code-label">PAIRING CODE</div>' +
@@ -4392,7 +4062,7 @@ function renderPairing(hub, req, res) {
                         '<span class="status-dot" aria-hidden="true"></span>' + meta.label +
                     '</span>' +
                 '</div>' +
-                '<div class="phone-display">📱 ' + phone + '</div>' +
+                '<div class="phone-display">' + phone + '</div>' +
                 codeBlock + reasonHtml +
                 '<div class="meta-grid">' +
                     '<div class="meta-item"><div class="meta-label">Generated</div><div class="meta-val">' + genTime + '</div></div>' +
@@ -4409,7 +4079,9 @@ function renderPairing(hub, req, res) {
                 title.hidden = true;
                 return;
             }
+            const oldCodes = new Map(Array.from(container.querySelectorAll('.pair-card')).map(function(card){return [card.dataset.session,card.querySelector('.btn-copy')?.dataset.code || ''];}));
             container.innerHTML = pairings.map(cardHtml).join('');
+            for (const card of container.querySelectorAll('.pair-card')) { const code=card.querySelector('.btn-copy')?.dataset.code; if(code && oldCodes.get(card.dataset.session)!==code)card.querySelector('.code-container').classList.add('code-new'); }
             title.hidden = false;
         }
 
@@ -4485,7 +4157,8 @@ function renderPairing(hub, req, res) {
             }
             generating = true;
             btn.disabled = true;
-            btn.textContent = '⏳ Generating…';
+            btn.textContent = 'Generating…';
+            btn.closest('.input-card').classList.add('is-generating');
             msg.className = 'status-msg';
             msg.textContent = '';
             try {
@@ -4493,27 +4166,28 @@ function renderPairing(hub, req, res) {
                 const data = await res.json();
                 if (data.success) {
                     msg.className = 'status-msg success';
-                    msg.textContent = '✅ Pairing requested — the code will appear below.';
+                    msg.textContent = 'Pairing requested — the code will appear below.';
                     resumePolling();
                 } else {
                     msg.className = 'status-msg error';
-                    msg.textContent = '❌ ' + (data.error || 'Generation failed');
+                    msg.textContent = data.error || 'Generation failed';
                 }
             } catch (e) {
                 msg.className = 'status-msg error';
-                msg.textContent = '❌ Network error. Please try again.';
+                msg.textContent = 'Network error. Please try again.';
             } finally {
                 generating = false;
                 btn.disabled = false;
-                btn.textContent = '⚡ Generate Pair Code';
+                btn.textContent = 'Generate pairing code ↗';
+                btn.closest('.input-card').classList.remove('is-generating');
             }
         }
 
-        function copyCode(btn) {
+        async function copyCode(btn) {
             const code = btn.getAttribute('data-code') || '';
-            navigator.clipboard.writeText(code);
+            try { await navigator.clipboard.writeText(code); } catch { btn.textContent='Copy unavailable'; return; }
             const oldText = btn.textContent;
-            btn.textContent = '✅ Copied!';
+            btn.textContent = 'Copied';
             btn.style.color = '#34D399';
             btn.style.borderColor = '#34D399';
             setTimeout(function() {
