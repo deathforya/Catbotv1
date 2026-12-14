@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { generateWAMessageFromContent, normalizeMessageContent, proto } from '@whiskeysockets/baileys';
-import { categories, operations } from './catalog.js';
+import { categories, operations, menuGroups, categoryItems } from './catalog.js';
 
 const ttl = 10 * 60_000;
 const nav = [['BACK','Back'],['HOME','Main Menu'],['CANCEL','Cancel']];
@@ -84,11 +84,17 @@ export class UtilityMenu {
     async category(ctx,category,page = 0) {
         const s = this.fresh(ctx,category);
         s.page = page;
-        const items = [...operations].filter(([,op])=>op.category===category);
-        const rows = items.slice(page*5,page*5+5).map(([id,op])=>[id,op.title]);
+        const items = categoryItems(category);
+        const rows = items.slice(page*5,page*5+5);
         if (page) rows.push(['PREV','Previous options']);
         if ((page+1)*5 < items.length) rows.push(['NEXT','More options']);
         await this.show(ctx,s,categories[category],rows.concat(nav));
+    }
+    async operationGroup(ctx,id,page=0) {
+        const group=menuGroups.get(id);
+        const s=this.fresh(ctx,group.category);
+        s.page=page;s.groupId=id;
+        await this.show(ctx,s,group.title,group.children.map(child=>[child,operations.get(child).title]).concat(nav));
     }
     async showTrackResults(ctx,tracks,source='youtube') {
         const s = this.fresh(ctx,'MUSIC');
@@ -176,15 +182,18 @@ export class UtilityMenu {
             return true;
         }
         if (id==='BACK' || id==='NEXT' || id==='PREV') {
-            if (id==='BACK' && !s.op && !['tracks','videoQuality'].includes(s.phase)) await this.home(ctx);
+            if (id==='BACK' && s.groupId && s.op) await this.operationGroup(ctx,s.groupId,s.page);
+            else if (id==='BACK' && s.groupId) await this.category(ctx,s.category,s.page);
+            else if (id==='BACK' && !s.op && !['tracks','videoQuality'].includes(s.phase)) await this.home(ctx);
             else await this.category(ctx,s.category,Math.max(0,s.page+(id==='NEXT'?1:id==='PREV'?-1:0)));
             return true;
         }
         if (Object.hasOwn(categories,id)) { await this.category(ctx,id); return true; }
+        if (menuGroups.has(id)) { await this.operationGroup(ctx,id,s.page); return true; }
         if (operations.has(id)) {
-            const page = s.page;
+            const page = s.page, groupId=s.groupId;
             s = this.fresh(ctx,s.category);
-            s.page = page;
+            s.page = page;s.groupId=groupId;
             s.op = operations.get(id);
             s.opId = id;
             if (ctx.isGroup && s.op.options?.some(([k,,,optional])=>k==='password' && !optional)) {

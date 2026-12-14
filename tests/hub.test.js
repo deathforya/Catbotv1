@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createCanvas } from 'canvas';
 import { proto } from '@whiskeysockets/baileys';
-import { categories,operations } from '../hub/catalog.js';
+import { categories,operations,menuGroups,categoryItems,hiddenMenuOperations } from '../hub/catalog.js';
 import { UtilityMenu,responseId } from '../hub/menu.js';
 import { receiveFile,discardFiles,invokeWorker,runUtility,cleanupOrphanedJobs } from '../hub/jobs.js';
 
@@ -48,7 +48,7 @@ test('all category pages stay within ten rows and navigation is sender-bound',as
             if(!a.rows.some(([k])=>k.endsWith('.NEXT'))) break;
             await select(m,a,'NEXT');
         }
-        for(const [k,op] of operations) if(op.category===category) assert(shown.has(k));
+        for(const [k] of categoryItems(category)) assert(shown.has(k));
         await select(m,a,'BACK');
     }
     a.raw={message:{buttonsResponseMessage:{selectedButtonId:other}}};
@@ -94,7 +94,7 @@ test('music provider inputs reach existing music and video commands unchanged',a
         ['PLAY','https://open.spotify.com/track/fixture'],['PLAY','https://open.spotify.com/playlist/fixture'],
         ['PLAY','https://music.apple.com/us/album/fixture/1?i=2'],['PLAY','https://music.apple.com/us/playlist/fixture/pl.1']
     ]){
-        await m.home(ctx);await select(m,ctx,'MUSIC');await select(m,ctx,'CMD_'+cmd);
+        await m.home(ctx);await select(m,ctx,'MUSIC');await select(m,ctx,'MUSIC_DOWNLOAD');await select(m,ctx,'CMD_'+cmd);
         message(ctx,input);await m.handle(ctx,null,dispatch);
         assert.deepEqual(calls.at(-1),[cmd.toLowerCase(),input]);
         assert.ok(registry.resolve(cmd));
@@ -144,7 +144,7 @@ test('video resolution choices dispatch just the selected resolution',async()=>{
     await select(m,ctx,'VIDEO_720',dispatch);
     assert.deepEqual(calls,[['video','720p '+url]]);
     await select(m,ctx,'BACK',dispatch);
-    assert.ok(ctx.rows.some(([id])=>id.endsWith('.CMD_VIDEO')));
+    assert.ok(ctx.rows.some(([id])=>id.endsWith('.MUSIC_DOWNLOAD')));
     m.clear();
 });
 
@@ -268,4 +268,23 @@ test('media slots are per-user and released after completion',async()=>{
     await first;
     await withMediaSlot(c,async()=>{});
     assert.equal(replies.length,1);
+});
+
+test('consolidated menus preserve operations and return to their parent',async()=>{
+    const c=context(),m=setup();
+    for(const [id,group] of menuGroups){
+        for(const child of group.children) assert.equal(operations.get(child).category,group.category);
+        assert.ok(categoryItems(group.category).some(([key])=>key===id));
+        await m.operationGroup(c,id);
+        assert.ok(c.rows.length<=10);
+        for(const child of group.children) assert.ok(c.rows.some(([key])=>key.endsWith('.'+child)));
+        await select(m,c,'BACK');
+        assert.ok(c.rows.some(([key])=>key.endsWith('.HOME')));
+    }
+    for(const id of hiddenMenuOperations) assert.ok(operations.has(id));
+    await m.operationGroup(c,'IMAGE_CONVERT');
+    await select(m,c,'IMAGE_PNG_JPG');
+    await select(m,c,'BACK');
+    assert.ok(c.rows.some(([key])=>key.endsWith('.IMAGE_PNG_JPG')));
+    m.clear();
 });

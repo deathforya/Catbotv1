@@ -96,3 +96,30 @@ av('ACOMPRESS','Compress audio',audio,1,[['bitrate','Choose MP3 bitrate',['64','
 av('AFORMAT','Convert audio',audio,1,[['format','Choose audio format',['mp3','wav','aac','m4a','flac','ogg']]]);
 av('AMERGE','Merge audio',audio,'merge');
 av('ATRIM','Trim audio',audio,1,[trim]);
+
+ // Presentation groups retain every original operation and worker key.
+export const menuGroups = new Map(Object.entries({
+    MUSIC_DOWNLOAD: {category:'MUSIC',title:'Download media',children:['CMD_PLAY','CMD_VIDEO','CMD_DL']},
+    BOT_INFO: {category:'BOT',title:'Bot info & stats',children:['CMD_ABOUT','CMD_STATS']},
+    PDF_OFFICE: {category:'PDF',title:'Office to PDF',children:['PDF_DOC','PDF_SHEET','PDF_SLIDES']},
+    IMAGE_CONVERT: {category:'IMAGE',title:'Convert image',children:['IMAGE_HEIC_JPG','IMAGE_WEBP_JPG','IMAGE_WEBP_PNG','IMAGE_PNG_JPG','IMAGE_JPG_PNG']},
+    IMAGE_OPTIMIZE: {category:'IMAGE',title:'Optimize images',children:['IMAGE_COMPRESS','IMAGE_RESIZE']},
+    ARCHIVE_CREATE_ZIP: {category:'ARCHIVE',title:'Create ZIP',children:['ARCHIVE_ZIP','ARCHIVE_PASSWORD']},
+    ARCHIVE_UNPACK: {category:'ARCHIVE',title:'Extract archive',children:['ARCHIVE_EXTRACT','ARCHIVE_SELECT']},
+    AV_VIDEO_OPTIMIZE: {category:'AV',title:'Optimize video',children:['AV_VCOMPRESS','AV_RESOLUTION']},
+    AV_VIDEO_IMAGES: {category:'AV',title:'Video to images',children:['AV_FRAMES','AV_THUMB']},
+    AV_AUDIO_OPTIMIZE: {category:'AV',title:'Convert / compress audio',children:['AV_AFORMAT','AV_ACOMPRESS']}
+}));
+export const hiddenMenuOperations = new Set(['CMD_UPTIME','CMD_MENU','IMAGE_ZIP']);
+export function categoryItems(category) {
+    const grouped = new Map();
+    for (const [id,group] of menuGroups) for (const child of group.children) grouped.set(child,id);
+    const rows = new Map();
+    for (const [id,op] of operations) {
+        if (op.category!==category || hiddenMenuOperations.has(id)) continue;
+        const groupId=grouped.get(id);
+        if(groupId) rows.set(groupId,menuGroups.get(groupId).title);
+        else rows.set(id,op.title);
+    }
+    return [...rows];
+}

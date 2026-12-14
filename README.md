@@ -62,13 +62,13 @@ globally capped at two concurrent workers.
 
 | Category | Operations |
 | --- | --- |
-| Music & Downloads | Music or playlist, download video, download from link |
+| Music & Downloads | Download media (music, video, link); Search open audio (Wikimedia Commons) |
 | Media Tools | Create sticker, sticker to image, text to speech, quote image |
 | Group Admin | Promote, demote, remove, add, mute, unmute, group info, invite link, reset link, list admins |
-| Bot Management | Ping, uptime, about, stats, claim/add owner, remove owner, change prefix, sessions, reconnect, broadcast, main menu |
-| PDF & Documents | PDF to Word; Word/Excel/PowerPoint to PDF; PDF to images; images to PDF; merge; extract pages; compress; extract text; OCR; page numbers; watermark; protect; unlock; compare |
-| Image & Photos | Compress (single/bulk, quality, format); HEIC/WebP/PNG/JPG conversions; passport sheet; solid-background removal; interpolation upscaling; bulk resize; DPI; EXIF; images to ZIP |
-| Compression & Archives | Create ZIP/7Z/TAR/GZIP; encrypted ZIP; repack folder archive; split; join parts; extract; extract selected members; test integrity; list contents |
+| Bot Management | Ping (includes uptime), Bot info & stats, claim/add owner, remove owner, change prefix, sessions, reconnect, broadcast |
+| PDF & Documents | PDF to Word; Office to PDF (Word/Excel/PowerPoint); PDF to images; images to PDF; merge; extract pages; compress; extract text; OCR; page numbers; watermark; protect; unlock; compare |
+| Image & Photos | Optimize images (compress or resize); Convert image (HEIC/WebP/PNG/JPG); passport sheet; solid-background removal; interpolation upscaling; DPI; EXIF (use Create ZIP for images) |
+| Compression & Archives | Create ZIP (plain or encrypted), 7Z/TAR/GZIP; repack folder archive; split; join parts; Extract archive (all or selected members); test integrity; list contents |
 | Audio & Video | Compress/convert/trim/merge video; video to GIF; extract audio; extract frames; change resolution; extract subtitles; thumbnail; compress/convert/trim/merge audio |
 
 ## Requirements
