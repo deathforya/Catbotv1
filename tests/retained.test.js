@@ -203,6 +203,7 @@ test('YouTube cookie probe validates and prioritizes environment input without l
 test('image and video stickers, sticker to PNG, and voice-note encoding',async t=>{
     const c=context();
     async function media(kind,bytes,command) {
+        const previousDeliveries=c.delivered.length;
         const encrypted=await encryptedStream(bytes,kind);
         const payload=fs.readFileSync(encrypted.encFilePath);
         fs.unlinkSync(encrypted.encFilePath);
@@ -211,6 +212,7 @@ test('image and video stickers, sticker to PNG, and voice-note encoding',async t
             c.raw.message={[kind+'Message']:{mediaKey:encrypted.mediaKey,url:'https://mmg.whatsapp.net/fixture'}};
             await registry.resolve(command).run(c);
         }finally{fetch.mock.restore();}
+        assert.equal(c.delivered.length,previousDeliveries+1,c.replies.at(-1));
         return c.delivered.at(-1)?.bytes;
     }
     const sticker=await media('image',createCanvas(64,64).toBuffer('image/png'),'sticker');
@@ -219,6 +221,26 @@ test('image and video stickers, sticker to PNG, and voice-note encoding',async t
     assert.equal(png?.toString('ascii',1,4),'PNG');
     const animated=await media('video',video,'sticker');
     assert.equal(animated?.toString('ascii',8,12),'WEBP');
+    // This high-motion clip exceeds the sticker limit at the default quality.
+    const noisyVideo=cp.execFileSync(ffmpeg,['-v','error','-f','lavfi','-i',
+        'testsrc2=size=512x512:rate=12:duration=3,noise=alls=70:allf=t+u:all_seed=12345',
+        '-c:v','libx264','-preset','ultrafast','-movflags','frag_keyframe+empty_moov','-f','mp4','pipe:1'],
+    {maxBuffer:16*1024*1024});
+    const compressed=await media('video',noisyVideo,'sticker');
+    assert.equal(c.delivered.at(-1).body.isAnimated,true);
+    assert.equal(compressed.toString('ascii',0,4),'RIFF');
+    assert.equal(compressed.readUInt32LE(4)+8,compressed.length);
+    assert.ok(compressed.length<=500*1024);
+    assert.equal(compressed.toString('ascii',8,16),'WEBPVP8X');
+    assert.equal(compressed.readUIntLE(24,3)+1,512);
+    assert.equal(compressed.readUIntLE(27,3)+1,512);
+    let frames=0;
+    for(let offset=12;offset+8<=compressed.length;){
+        if(compressed.toString('ascii',offset,offset+4)==='ANMF') frames++;
+        const size=compressed.readUInt32LE(offset+4);
+        offset+=8+size+(size%2);
+    }
+    assert.ok(frames>1);
     t.mock.method(EdgeTTS.prototype,'synthesize',async()=>{});
     t.mock.method(EdgeTTS.prototype,'toBuffer',async()=>audio);
     c.argText='Voice note fixture'; c.args=c.argText.split(' ');

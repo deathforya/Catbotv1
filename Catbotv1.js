@@ -2036,6 +2036,14 @@ function cleanupDir(dir) {
 
 // ─── module: services/sticker.js ───────────────────────────────────────
 const STICKER_FILTER = 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000';
+const ANIMATED_STICKER_LIMIT = 500 * 1024;
+const STATIC_STICKER_LIMIT = 100 * 1024;
+const VIDEO_STICKER_PRESETS = [
+    { seconds: 6, contentSize: 512, fps: 12, quality: 70 },
+    { seconds: 6, contentSize: 384, fps: 10, quality: 55 },
+    { seconds: 4, contentSize: 320, fps: 8, quality: 45 },
+    { seconds: 2, contentSize: 256, fps: 8, quality: 35 },
+];
 
 async function imageToSticker(buffer) {
     if (!HAS_FFMPEG) throw new Error('ffmpeg is required for stickers');
@@ -2063,17 +2071,26 @@ async function stickerToImage(buffer) {
     return result.stdout;
 }
 
-async function videoToSticker(buffer, seconds = 6) {
+async function videoToSticker(buffer) {
     if (!HAS_FFMPEG) throw new Error('ffmpeg is required for stickers');
-    const result = await spawnFfmpeg({
-        args: ['-y', '-i', 'pipe:0', '-t', String(Math.min(Math.max(seconds, 1), 10)), '-r', '12',
-            '-vf', `${STICKER_FILTER},fps=12`, '-an', '-c:v', 'libwebp', '-quality', '70', '-loop', '0', '-f', 'webp', 'pipe:1'],
-        input: buffer, maxBytes: 30 * 1024 * 1024
-    });
-    if (result.status !== 0 || !result.stdout?.length) {
-        throw new Error('could not convert video to sticker');
+    for (const { seconds, contentSize, fps, quality } of VIDEO_STICKER_PRESETS) {
+        const filter = `fps=${fps},scale=${contentSize}:${contentSize}:force_original_aspect_ratio=decrease:force_divisible_by=2,` +
+            'format=yuva420p,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000';
+        const { status, stdout: sticker } = await spawnFfmpeg({
+            args: ['-y', '-i', 'pipe:0', '-t', String(seconds), '-vf', filter, '-an',
+                '-c:v', 'libwebp_anim', '-quality', String(quality), '-loop', '0', '-f', 'webp', 'pipe:1'],
+            input: buffer, maxBytes: 30 * 1024 * 1024
+        });
+        if (status !== 0 || sticker.length < 21 || sticker.toString('ascii', 0, 4) !== 'RIFF' ||
+            sticker.toString('ascii', 8, 12) !== 'WEBP' || sticker.readUInt32LE(4) + 8 !== sticker.length) {
+            throw new Error('could not convert video to a valid WebP sticker');
+        }
+        // libwebp can collapse identical video frames into a static WebP.
+        const isAnimated = sticker.toString('ascii', 12, 16) === 'VP8X' && (sticker[20] & 0x02) !== 0;
+        const limit = isAnimated ? ANIMATED_STICKER_LIMIT : STATIC_STICKER_LIMIT;
+        if (sticker.length <= limit) return { sticker, isAnimated };
     }
-    return result.stdout;
+    throw new Error('sticker is too large. Try a shorter clip or one with less motion');
 }
 
 // ─── module: services/tts.js ───────────────────────────────────────
@@ -2779,8 +2796,8 @@ registry.register({
             const buffer = await download(source);
             if (!buffer?.length) throw new Error('empty media');
             if (buffer.length > 30 * 1024 * 1024) throw new Error('media is too large (max 30 MB)');
-            const sticker = media.kind === 'image' ? await imageToSticker(buffer) : await videoToSticker(buffer, 6);
-            await ctx.sock.sendMessage(ctx.chat, { sticker }, { quoted: ctx.raw });
+            const content = media.kind === 'image' ? { sticker: await imageToSticker(buffer) } : await videoToSticker(buffer);
+            await ctx.sock.sendMessage(ctx.chat, content, { quoted: ctx.raw });
             await ctx.react('✅');
         } catch (e) {
             await ctx.react('❌');
